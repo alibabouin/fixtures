@@ -3,7 +3,20 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
 <title>Weekly fixtures</title>
+<script>
+/* Runs before first paint so the page never flashes the wrong theme:
+   saved choice first, otherwise the system preference. */
+(function () {
+  var t = null;
+  try { t = localStorage.getItem("fixtures:theme"); } catch (e) { /* storage unavailable */ }
+  if (t !== "light" && t !== "dark") {
+    t = window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  document.documentElement.setAttribute("data-theme", t);
+})();
+</script>
 <style>
   :root {
     --bg: #eef1f4;
@@ -18,20 +31,18 @@
     --done-bg: #e6eaee; --done-ink: #4b5866;
     color-scheme: light;
   }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #10161d;
-      --surface: #18212b;
-      --ink: #e8edf2;
-      --muted: #94a3b3;
-      --line: #2a3643;
-      --accent: #e8edf2;
-      --warn-bg: #3a2b0c; --warn-ink: #f2c46d;
-      --bad-bg: #3d1818;  --bad-ink: #f19a9a;
-      --live-bg: #12331e; --live-ink: #7fdc9d;
-      --done-bg: #243040; --done-ink: #a9b6c4;
-      color-scheme: dark;
-    }
+  :root[data-theme="dark"] {
+    --bg: #10161d;
+    --surface: #18212b;
+    --ink: #e8edf2;
+    --muted: #94a3b3;
+    --line: #2a3643;
+    --accent: #e8edf2;
+    --warn-bg: #3a2b0c; --warn-ink: #f2c46d;
+    --bad-bg: #3d1818;  --bad-ink: #f19a9a;
+    --live-bg: #12331e; --live-ink: #7fdc9d;
+    --done-bg: #243040; --done-ink: #a9b6c4;
+    color-scheme: dark;
   }
   * { box-sizing: border-box; }
   html { -webkit-text-size-adjust: 100%; }
@@ -49,6 +60,7 @@
     padding-bottom: max(3rem, env(safe-area-inset-bottom));
   }
 
+  header { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; }
   header h1 { margin: 0; font-size: 1.9rem; font-weight: 700; letter-spacing: -0.02em; }
   header p { margin: .25rem 0 0; color: var(--muted); }
 
@@ -63,6 +75,10 @@
   button:hover { border-color: var(--muted); }
   button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   button:disabled { opacity: .5; cursor: default; }
+
+  /* While a new week loads, the previous content stays put and only dims if loading is slow (no flash on fast loads). */
+  #content { transition: opacity .12s; }
+  #content.busy { opacity: .5; pointer-events: none; transition: opacity .15s .3s; }
 
   .chips { display: flex; flex-direction: column; gap: .5rem; margin-bottom: 1.5rem; }
   .group { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
@@ -87,11 +103,12 @@
     display: inline-flex; align-items: center; justify-content: center;
     padding: .3rem; min-height: 2rem; min-width: 2rem;
   }
-  .eye[hidden] { display: none; }
   .eye svg { width: 1.05rem; height: 1.05rem; }
   .eye[aria-pressed="true"] { color: var(--ink); }
   .eye:disabled { opacity: .3; }
   .day-eye { margin-left: auto; }
+  .theme-btn { flex: none; min-height: 2.5rem; min-width: 2.5rem; }
+  .theme-btn svg { width: 1.3rem; height: 1.3rem; }
 
   .day { margin: 0 0 1.5rem; }
   .day h2 {
@@ -145,8 +162,11 @@
 <body>
 <main>
   <header>
-    <h1>Games this week</h1>
-    <p>Kickoff times in Paris time. Scores stay hidden until you reveal them: tap a game’s status, or the eye next to a day, a group or a competition.</p>
+    <div>
+      <h1>Games this week</h1>
+      <p>Kickoff times in Paris time. Scores stay hidden until you reveal them: tap a game’s status, or the eye next to a day, a group or a competition.</p>
+    </div>
+    <button id="theme" class="eye theme-btn" type="button"></button>
   </header>
 
   <div class="nav">
@@ -156,9 +176,11 @@
     <button id="next" type="button">Next week</button>
   </div>
 
-  <div class="chips" id="chips" role="group" aria-label="Competitions"></div>
-  <div id="errors"></div>
-  <div id="games" aria-live="polite"></div>
+  <div id="content">
+    <div class="chips" id="chips" role="group" aria-label="Competitions"></div>
+    <div id="errors"></div>
+    <div id="games" aria-live="polite"></div>
+  </div>
 
   <footer>Data from ESPN’s public scoreboard feed, which is unofficial and may change without notice.</footer>
 </main>
@@ -196,6 +218,8 @@ const COMPETITIONS = [
 const TZ = "Europe/Paris";
 const API = "https://site.api.espn.com/apis/site/v2/sports/soccer/";
 const STORAGE_KEY = "fixtures:selected:v2";
+const THEME_KEY = "fixtures:theme";
+const CACHE_PREFIX = "fixtures:cache:v3:";
 
 const dateKeyFmt = new Intl.DateTimeFormat("en-US", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit" });
 // YYYY-MM-DD of a Date in Paris time, built from parts so it doesn't depend on locale formatting quirks
@@ -219,21 +243,61 @@ const shortYearFmt = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", day: "n
 const $ = (id) => document.getElementById(id);
 const DAY_MS = 864e5;
 
+const svg = (inner) => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + inner + "</svg>";
+const EYE = svg('<path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/>');
+const EYE_OFF = svg('<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/>');
+const MOON = svg('<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>');
+const SUN = svg('<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>');
+
 let weekOffset = 0;
 let selected = loadSelection();
 let loadId = 0;
-const cache = new Map(); // url -> Promise<events[]>
-const EYE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg>';
-const EYE_OFF = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
 let weekGames = [];             // every game of the week, all competitions (scores live here, not in the page)
 let currentGames = [];          // the subset shown right now (selected competitions only)
 let visibleKeys = null;         // competitions that have games this week (null until the first load finishes)
+let chipSig = "";               // which competitions the chips were last built for
 let loading = false;
-const painters = new Map();     // game id -> function repainting its pill
-const dayEyes = new Map();       // day key -> { btn, day }
-const eyeButtons = new Map();   // competition key -> its "all scores" button
+let hasRendered = false;        // false until the first load has painted something
+const painters = new Map();      // game id -> function repainting its pill
+const eyeButtons = new Map();    // competition key -> its "all scores" button
+const chipButtons = new Map();   // competition key -> its chip
+const dayEyes = new Map();       // day key -> { btn, items }
 const groupControls = new Map(); // group name -> { toggle, eye, items }
 const revealed = new Set(); // ids of games whose score the person chose to show (this visit only)
+
+/* ---------- theme: system preference by default, manual toggle overrides ---------- */
+const systemDark = window.matchMedia ? matchMedia("(prefers-color-scheme: dark)") : null;
+const systemTheme = () => (systemDark && systemDark.matches ? "dark" : "light");
+const currentTheme = () => (document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light");
+function storedTheme() {
+  try { const t = localStorage.getItem(THEME_KEY); return t === "light" || t === "dark" ? t : null; } catch (e) { return null; }
+}
+function paintThemeButton() {
+  const dark = currentTheme() === "dark";
+  const btn = $("theme");
+  btn.innerHTML = dark ? SUN : MOON;            // shows what a tap switches to
+  const text = dark ? "Switch to light mode" : "Switch to dark mode";
+  btn.title = text;
+  btn.setAttribute("aria-label", text);
+}
+function applyTheme(t) {
+  document.documentElement.setAttribute("data-theme", t);
+  paintThemeButton();
+}
+$("theme").addEventListener("click", () => {
+  const next = currentTheme() === "dark" ? "light" : "dark";
+  applyTheme(next);
+  try {
+    // choosing the system's own theme goes back to following the system
+    if (next === systemTheme()) localStorage.removeItem(THEME_KEY); else localStorage.setItem(THEME_KEY, next);
+  } catch (e) { /* ignore */ }
+});
+if (systemDark) {
+  const onSystemChange = () => { if (!storedTheme()) applyTheme(systemTheme()); };
+  if (systemDark.addEventListener) systemDark.addEventListener("change", onSystemChange);
+  else if (systemDark.addListener) systemDark.addListener(onSystemChange);
+}
+paintThemeButton();
 
 /* ---------- selection (remembered between visits when storage is available) ---------- */
 function loadSelection() {
@@ -263,20 +327,85 @@ function weekBounds(offset) {
   return { monday, sunday };
 }
 
-/* ---------- fetching ---------- */
+/* ---------- fetching: one request per competition per day, cached ---------- */
+// Responses are cut down to the few fields the page uses and cached in memory and in localStorage.
+// Lifetime depends on how likely the data is to change.
+const memory = new Map(); // "slug|day" -> { t: fetchedAt, p: Promise<events[]> }
+
+function ttlFor(dayKey) {
+  const today = parisKey(new Date());
+  if (dayKey < today) return 6 * 3600e3;  // past: results won't change
+  if (dayKey > today) return 30 * 60e3;   // future: the schedule rarely changes
+  return 60e3;                            // today: scores move
+}
+
+function slimEvent(ev) {
+  const type = (ev.status && ev.status.type) || {};
+  const competitors = ((ev.competitions || [])[0] || {}).competitors || [];
+  return {
+    id: ev.id,
+    date: ev.date,
+    status: { type: { name: type.name, description: type.description, state: type.state } },
+    competitions: [{
+      competitors: competitors.map((c) => ({
+        homeAway: c.homeAway,
+        score: c.score,
+        shootoutScore: c.shootoutScore,
+        team: { displayName: c.team && c.team.displayName, name: c.team && c.team.name },
+      })),
+    }],
+  };
+}
+
+function readCache(key) {
+  try {
+    const o = JSON.parse(localStorage.getItem(CACHE_PREFIX + key));
+    return o && Array.isArray(o.ev) ? o : null;
+  } catch (e) { return null; }
+}
+function writeCache(key, ev) {
+  try { localStorage.setItem(CACHE_PREFIX + key, JSON.stringify({ t: Date.now(), ev })); } catch (e) { /* full or unavailable */ }
+}
+function pruneCache() { // drop anything older than a day
+  try {
+    localStorage.removeItem("fixtures:rangeMode"); // left over from an earlier version
+    for (const k of Object.keys(localStorage)) {
+      if (k.indexOf("fixtures:cache:") !== 0) continue;
+      let old = k.indexOf(CACHE_PREFIX) !== 0;
+      if (!old) { try { old = Date.now() - JSON.parse(localStorage.getItem(k)).t > DAY_MS; } catch (e) { old = true; } }
+      if (old) localStorage.removeItem(k);
+    }
+  } catch (e) { /* ignore */ }
+}
+
 function fetchDay(slug, dayKey) {
-  const url = `${API}${slug}/scoreboard?dates=${dayKey.replace(/-/g, "")}`;
-  if (!cache.has(url)) {
-    const p = fetch(url)
-      .then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status} ${r.statusText} (${url})`);
-        return r.json();
-      })
-      .then((json) => json.events || []);
-    p.catch(() => cache.delete(url)); // allow retry on next load
-    cache.set(url, p);
+  const key = `${slug}|${dayKey}`;
+  const ttl = ttlFor(dayKey);
+  const now = Date.now();
+
+  const hit = memory.get(key);
+  if (hit && now - hit.t < ttl) return hit.p;
+
+  const stored = readCache(key);
+  if (stored && now - stored.t < ttl) {
+    const p = Promise.resolve(stored.ev);
+    memory.set(key, { t: stored.t, p });
+    return p;
   }
-  return cache.get(url);
+
+  const url = `${API}${slug}/scoreboard?dates=${dayKey.replace(/-/g, "")}`;
+  const p = fetch(url)
+    .then((r) => {
+      if (!r.ok) throw new Error(`HTTP ${r.status} ${r.statusText} (${url})`);
+      return r.json();
+    })
+    .then((json) => (json.events || []).map(slimEvent));
+  memory.set(key, { t: now, p });
+  p.then(
+    (ev) => writeCache(key, ev),
+    () => { const m = memory.get(key); if (m && m.p === p) memory.delete(key); } // allow retry on next load
+  );
+  return p;
 }
 
 /* ---------- status styling (never reads scores) ---------- */
@@ -348,14 +477,13 @@ async function load() {
   const sundayKey = dateToKey(sunday);
 
   $("range").textContent = `${shortFmt.format(monday)} – ${shortYearFmt.format(sunday)}`;
-  $("errors").replaceChildren();
 
-  weekGames = [];
-  currentGames = [];
-  refreshEyes();
-  $("games").replaceChildren(message("Loading games…"));
+  // Nothing is cleared here: the previous week stays on screen (dimmed only if loading is slow)
+  // and is swapped for the new one in a single step below.
+  if (hasRendered) $("content").classList.add("busy");
+  else $("games").replaceChildren(message("Loading games…"));
 
-  // ESPN's day boundaries aren't Paris-based: fetch a day on each side, filter below.
+  // ESPN's day boundaries aren't Paris-based: fetch a day on each side of the week, filter below.
   const dayKeys = [];
   for (let i = -1; i <= 7; i++) dayKeys.push(dateToKey(new Date(monday.getTime() + i * DAY_MS)));
 
@@ -366,7 +494,7 @@ async function load() {
 
   const games = new Map();
   const errors = [];
-  const failed = new Set(); // competitions with at least one failed request: their emptiness is unknown
+  const failed = new Set(); // competitions whose request failed: their emptiness is unknown
   results.forEach((res, i) => {
     const comp = jobs[i].comp;
     if (res.status === "rejected") {
@@ -392,24 +520,27 @@ async function load() {
     }
   });
 
-  renderErrors(errors, jobs.length);
   weekGames = [...games.values()].sort((a, b) => a.kickoff - b.kickoff);
-
   const withGames = new Set(weekGames.map((g) => g.comp.key));
   visibleKeys = new Set(COMPETITIONS.filter((c) => withGames.has(c.key) || failed.has(c.key)).map((c) => c.key));
 
+  // One synchronous swap: errors, chips and list change together, so the browser paints a single update.
+  renderErrors(errors, jobs.length);
   loading = false;
   renderChips();
   render();
+  hasRendered = true;
+  $("content").classList.remove("busy");
 }
 
 // Re-draw the list from what is already loaded (used when competitions are toggled: no refetch needed).
 function render() {
   currentGames = weekGames.filter((g) => selected.has(g.comp.key));
+  const root = $("games");
   if (visibleKeys && visibleKeys.size === 0) {
-    $("games").replaceChildren(message("No games this week in any of these competitions."));
+    root.replaceChildren(message("No games this week in any of these competitions."));
   } else if (!selected.size) {
-    $("games").replaceChildren(message("No competition selected. Turn on at least one above."));
+    root.replaceChildren(message("No competition selected. Turn on at least one above."));
   } else {
     renderGames(currentGames);
   }
@@ -427,23 +558,22 @@ function message(text) { return el("p", "message", text); }
 
 function renderErrors(errors, total) {
   const box = $("errors");
-  box.replaceChildren();
-  if (!errors.length) return;
+  if (!errors.length) { box.replaceChildren(); return; }
   const wrap = el("details", "error");
   wrap.append(el("summary", "", `${errors.length} of ${total} requests failed, so some games may be missing.`));
   wrap.append(el("pre", "", errors.join("\n")));
-  box.append(wrap);
+  box.replaceChildren(wrap);
 }
 
 function renderGames(list) {
   const root = $("games");
-  root.replaceChildren();
   painters.clear();
   dayEyes.clear();
   if (!list.length) {
-    root.append(message("No games this week for the selected competitions."));
+    root.replaceChildren(message("No games this week for the selected competitions."));
     return;
   }
+  const frag = document.createDocumentFragment(); // built off-screen, attached once
   const todayKey = parisKey(new Date());
   const byDay = new Map();
   for (const g of list) {
@@ -454,6 +584,7 @@ function renderGames(list) {
     const section = el("section", "day");
     const h2 = el("h2", "", dayFmt.format(keyToDate(day)));
     if (day === todayKey) h2.append(el("span", "today", "Today"));
+
     const dayEye = el("button", "eye day-eye");
     dayEye.type = "button";
     dayEye.addEventListener("click", () => toggleScores(items));
@@ -480,8 +611,9 @@ function renderGames(list) {
       ul.append(li);
     }
     section.append(ul);
-    root.append(section);
+    frag.append(section);
   }
+  root.replaceChildren(frag);
 }
 
 function hasScore(g) {
@@ -535,7 +667,8 @@ function statusControl(g) {
   return btn;
 }
 
-// "Show/hide every score" buttons: one per day (in its heading), one per competition (next to its chip) and one per group (Spain, Europe...).
+// "Show/hide every score" buttons: one per day (in its heading), one per competition (next to its chip)
+// and one per group (Spain, Europe...).
 function paintEye(btn, games, what, when) {
   const ids = games.filter(hasScore).map((g) => g.id);
   const all = ids.length > 0 && ids.every((id) => revealed.has(id));
@@ -555,8 +688,7 @@ function refreshEyes() {
     const btn = eyeButtons.get(c.key);
     if (!btn) continue;
     const show = selected.has(c.key);
-    btn.hidden = !show;
-    btn.parentNode.classList.toggle("has-eye", show);
+    btn.style.visibility = show ? "visible" : "hidden"; // keeps its space, so the row doesn't shift
     if (show) paintEye(btn, currentGames.filter((g) => g.comp.key === c.key), c.name);
   }
   for (const [name, ref] of groupControls) {
@@ -580,18 +712,29 @@ function toggleScores(games) {
   refreshEyes();
 }
 
+// Bring the chips' on/off look in line with `selected` without rebuilding them.
+function syncChips() {
+  for (const [key, b] of chipButtons) b.setAttribute("aria-pressed", selected.has(key));
+}
+
 function renderChips() {
   const box = $("chips");
-  box.replaceChildren();
+  // Same competitions as last time (the usual case when changing weeks): keep the existing chips.
+  const sig = [...visibleKeys].join(",");
+  if (sig === chipSig && box.firstChild) { syncChips(); refreshEyes(); return; }
+  chipSig = sig;
+
   eyeButtons.clear();
+  chipButtons.clear();
   groupControls.clear();
   const groups = [];
   for (const c of COMPETITIONS) {
-    if (visibleKeys && !visibleKeys.has(c.key)) continue; // no game this week: hide it
+    if (!visibleKeys.has(c.key)) continue; // no game this week: hide it
     let g = groups.find((x) => x.name === c.group);
     if (!g) { g = { name: c.group, items: [] }; groups.push(g); }
     g.items.push(c);
   }
+  const frag = document.createDocumentFragment();
   for (const g of groups) {
     const row = el("div", "group");
 
@@ -603,8 +746,8 @@ function renderChips() {
       const allOn = g.items.every((c) => selected.has(c.key));
       for (const c of g.items) { if (allOn) selected.delete(c.key); else selected.add(c.key); }
       saveSelection();
-      renderChips();
-      if (!loading) render();
+      syncChips();
+      render();
     });
     const groupEye = el("button", "eye group-eye");
     groupEye.type = "button";
@@ -618,26 +761,27 @@ function renderChips() {
       const b = el("button", "chip");
       b.type = "button";
       b.style.setProperty("--c", c.color);
-      b.setAttribute("aria-pressed", selected.has(c.key));
       b.append(el("span", "dot"), document.createTextNode(c.name));
       b.addEventListener("click", () => {
         if (selected.has(c.key)) selected.delete(c.key); else selected.add(c.key);
-        b.setAttribute("aria-pressed", selected.has(c.key));
+        syncChips();
         saveSelection();
-        if (!loading) render(); else refreshEyes();
+        render();
       });
+      chipButtons.set(c.key, b);
 
       const eye = el("button", "eye");
       eye.type = "button";
-      eye.style.setProperty("--c", c.color);
       eye.addEventListener("click", () => toggleScores(currentGames.filter((x) => x.comp.key === c.key)));
       eyeButtons.set(c.key, eye);
 
       wrap.append(b, eye);
       row.append(wrap);
     }
-    box.append(row);
+    frag.append(row);
   }
+  box.replaceChildren(frag);
+  syncChips();
   refreshEyes();
 }
 
@@ -646,7 +790,7 @@ $("prev").addEventListener("click", () => { weekOffset--; load(); });
 $("next").addEventListener("click", () => { weekOffset++; load(); });
 $("now").addEventListener("click", () => { weekOffset = 0; load(); });
 
-renderChips();
+pruneCache();
 load();
 </script>
 </body>
