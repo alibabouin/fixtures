@@ -64,8 +64,20 @@
   header h1 { margin: 0; font-size: 1.9rem; font-weight: 700; letter-spacing: -0.02em; }
   header p { margin: .25rem 0 0; color: var(--muted); }
 
-  .nav { display: flex; gap: .5rem; align-items: center; margin: 1.25rem 0 .75rem; flex-wrap: wrap; }
-  .nav .range { font-weight: 600; margin-right: auto; font-variant-numeric: tabular-nums; }
+  .nav { position: relative; margin: 1.25rem 0 .75rem; }
+  #range { font-weight: 700; font-variant-numeric: tabular-nums; }
+  #range::after { content: " ▾"; }
+  #panel { position: absolute; top: calc(100% + .4rem); left: 0; z-index: 5; width: min(21rem, 100%); padding: .75rem;
+    background: var(--surface); border: 1px solid var(--line); border-radius: .75rem; box-shadow: 0 8px 24px rgb(0 0 0 / .18); }
+  #panel[hidden] { display: none; }
+  #panel .row { display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin-bottom: .5rem; }
+  .seg { display: flex; gap: .25rem; }
+  .cal { display: grid; grid-template-columns: repeat(7, 1fr); row-gap: 2px; text-align: center; }
+  .cal span { color: var(--muted); font-size: .8rem; }
+  .cal button { min-width: 0; padding: 0; border-color: transparent; background: transparent; border-radius: 0; min-height: 2.75rem; }
+  .cal button.other { color: var(--muted); }
+  .cal button.is-today { border-color: var(--ink); }
+  #panel [aria-pressed="true"] { background: var(--ink); color: var(--bg); }
   button {
     -webkit-appearance: none; appearance: none;
     font: inherit; color: var(--ink); background: var(--surface);
@@ -163,17 +175,26 @@
 <main>
   <header>
     <div>
-      <h1>Games this week</h1>
+      <h1>Games</h1>
       <p>Kickoff times in Paris time. Scores stay hidden until you reveal them: tap a game’s status, or the eye next to a day, a group or a competition.</p>
     </div>
     <button id="theme" class="eye theme-btn" type="button"></button>
   </header>
 
-  <div class="nav">
-    <span class="range" id="range"></span>
-    <button id="prev" type="button">Previous week</button>
-    <button id="now" type="button">This week</button>
-    <button id="next" type="button">Next week</button>
+  <div class="nav" id="picker">
+    <button id="range" type="button" aria-expanded="false" aria-controls="panel"></button>
+    <div id="panel" role="group" aria-label="Choose a day or week" hidden>
+      <div class="row">
+        <div class="seg"><button id="vday" type="button">Day</button><button id="vweek" type="button">Week</button></div>
+        <button id="now" type="button">Today</button>
+      </div>
+      <div class="row">
+        <button id="prev" type="button" aria-label="Previous month">‹</button>
+        <strong id="month" aria-live="polite"></strong>
+        <button id="next" type="button" aria-label="Next month">›</button>
+      </div>
+      <div class="cal" id="cal"></div>
+    </div>
   </div>
 
   <div id="content">
@@ -249,11 +270,15 @@ const EYE_OFF = svg('<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-
 const MOON = svg('<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>');
 const SUN = svg('<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>');
 
-let weekOffset = 0;
+const VIEW_KEY = "fixtures:view";
+let view = "week";              // "day" or "week"
+try { if (localStorage.getItem(VIEW_KEY) === "day") view = "day"; } catch (e) { /* ignore */ }
+let anchor = null;              // chosen date "YYYY-MM-DD"; null follows today
+let month = null;               // month shown in the calendar
 let selected = loadSelection();
 let loadId = 0;
 let timer = 0;                  // next automatic refresh
-let shownMonday = "";
+let shownRange = "";
 let weekGames = [];             // every game of the week, all competitions (scores live here, not in the page)
 let currentGames = [];          // the subset shown right now (selected competitions only)
 let visibleKeys = null;         // competitions that have games this week (null until the first load finishes)
@@ -321,13 +346,14 @@ function saveSelection() {
 const keyToDate = (key) => new Date(key + "T12:00:00Z");
 const dateToKey = (d) => d.toISOString().slice(0, 10);
 
-function weekBounds(offset) {
-  const today = keyToDate(parisKey(new Date()));
-  const sinceMonday = (today.getUTCDay() + 6) % 7;
-  const monday = new Date(today.getTime() + (offset * 7 - sinceMonday) * DAY_MS);
-  const sunday = new Date(monday.getTime() + 6 * DAY_MS);
-  return { monday, sunday };
+const mondayOf = (d) => new Date(d.getTime() - ((d.getUTCDay() + 6) % 7) * DAY_MS);
+function bounds() {
+  const day = keyToDate(anchor || parisKey(new Date()));
+  if (view === "day") return { from: day, to: day };
+  const from = mondayOf(day);
+  return { from, to: new Date(from.getTime() + 6 * DAY_MS) };
 }
+const period = () => (view === "week" ? "this week" : "on this day");
 
 /* ---------- fetching: one request per competition per day, cached ---------- */
 // How long a response stays fresh depends on what is in it.
@@ -506,21 +532,23 @@ async function load(only) { // only: limit requests to these "slug|day" keys
   const myId = ++loadId;
   loading = true;
   clearTimeout(timer);
-  const { monday, sunday } = weekBounds(weekOffset);
-  const mondayKey = dateToKey(monday);
-  const sundayKey = dateToKey(sunday);
+  const { from, to } = bounds();
+  const fromKey = dateToKey(from);
+  const toKey = dateToKey(to);
+  const rangeKey = fromKey + toKey;
 
-  $("range").textContent = `${shortFmt.format(monday)} – ${shortYearFmt.format(sunday)}`;
+  $("range").textContent = view === "day" ? `${dayFmt.format(from)} ${from.getUTCFullYear()}`
+    : `${shortFmt.format(from)} – ${shortYearFmt.format(to)}`;
 
   // Nothing is cleared here: the previous week stays on screen (dimmed only if loading is slow)
   // and is swapped for the new one in a single step below.
-  // a background refresh of the same week doesn't dim the page
-  if (hasRendered) $("content").classList.toggle("busy", mondayKey !== shownMonday);
+  // a background refresh of the same dates doesn't dim the page
+  if (hasRendered) $("content").classList.toggle("busy", rangeKey !== shownRange);
   else $("games").replaceChildren(message("Loading games…"));
 
-  // ESPN's day boundaries aren't Paris-based: fetch a day on each side of the week, filter below.
+  // ESPN's day boundaries aren't Paris-based: fetch a day on each side of the range, filter below.
   const dayKeys = [];
-  for (let i = -1; i <= 7; i++) dayKeys.push(dateToKey(new Date(monday.getTime() + i * DAY_MS)));
+  for (let t = from.getTime() - DAY_MS; t <= to.getTime() + DAY_MS; t += DAY_MS) dayKeys.push(dateToKey(new Date(t)));
 
   // Every competition is fetched (not only the selected ones) so we know which have no games this week.
   const jobs = COMPETITIONS.flatMap((c) => dayKeys.map((d) => ({ comp: c, day: d })));
@@ -545,7 +573,7 @@ async function load(only) { // only: limit requests to these "slug|day" keys
     for (const ev of events) {
       const kickoff = parseKickoff(ev.date);
       const day = parisKey(kickoff);
-      if (day < mondayKey || day > sundayKey) continue;
+      if (day < fromKey || day > toKey) continue;
       const competitors = ((ev.competitions || [])[0] || {}).competitors || [];
       games.set(comp.slug + ev.id, {
         kickoff, day, comp, t, failed: !!error, src: jobs[i].day,
@@ -570,7 +598,7 @@ async function load(only) { // only: limit requests to these "slug|day" keys
   renderChips();
   render();
   hasRendered = true;
-  shownMonday = mondayKey;
+  shownRange = rangeKey;
   $("content").classList.remove("busy");
   schedule();
 }
@@ -580,7 +608,7 @@ function render() {
   currentGames = weekGames.filter((g) => selected.has(g.comp.key));
   const root = $("games");
   if (visibleKeys && visibleKeys.size === 0) {
-    root.replaceChildren(message("No games this week in any of these competitions."));
+    root.replaceChildren(message(`No games ${period()} in any of these competitions.`));
   } else if (!selected.size) {
     root.replaceChildren(message("No competition selected. Turn on at least one above."));
   } else {
@@ -612,7 +640,7 @@ function renderGames(list) {
   painters.clear();
   dayEyes.clear();
   if (!list.length) {
-    root.replaceChildren(message("No games this week for the selected competitions."));
+    root.replaceChildren(message(`No games ${period()} for the selected competitions.`));
     return;
   }
   const frag = document.createDocumentFragment(); // built off-screen, attached once
@@ -718,7 +746,7 @@ function statusControl(g) {
 function paintEye(btn, games, what, when) {
   const ids = games.filter(hasScore).map((g) => g.id);
   const all = ids.length > 0 && ids.every((id) => revealed.has(id));
-  const noun = [what, "scores", when || "this week"].filter(Boolean).join(" ");
+  const noun = [what, "scores", when || period()].filter(Boolean).join(" ");
   const text = ids.length === 0
     ? `No ${noun} to show`
     : `${all ? "Hide" : "Show"} all ${noun}`;
@@ -874,9 +902,59 @@ window.addEventListener("pageshow", (e) => { if (e.persisted) comeBack(); });
 setInterval(() => { if (!document.hidden) for (const paint of painters.values()) paint(); }, 30e3);
 
 /* ---------- wiring ---------- */
-$("prev").addEventListener("click", () => { weekOffset--; load(); });
-$("next").addEventListener("click", () => { weekOffset++; load(); });
-$("now").addEventListener("click", () => { weekOffset = 0; load(); });
+function paintPicker() {
+  const todayKey = parisKey(new Date());
+  const { from, to } = bounds();
+  const a = dateToKey(from), b = dateToKey(to);
+  $("vday").setAttribute("aria-pressed", view === "day");
+  $("vweek").setAttribute("aria-pressed", view === "week");
+  $("month").textContent = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", month: "long", year: "numeric" }).format(month);
+  const cells = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].map((d) => el("span", "", d));
+  const m = month.getUTCMonth();
+  const end = new Date(Date.UTC(month.getUTCFullYear(), m + 1, 0, 12));
+  for (let d = mondayOf(month); d <= end || d.getUTCDay() !== 1; d = new Date(d.getTime() + DAY_MS)) {
+    const key = dateToKey(d);
+    const btn = el("button", (d.getUTCMonth() !== m ? "other " : "") + (key === todayKey ? "is-today" : ""), String(d.getUTCDate()));
+    btn.type = "button";
+    btn.setAttribute("aria-label", dayFmt.format(d));
+    btn.setAttribute("aria-pressed", key >= a && key <= b);
+    btn.addEventListener("click", () => pick(key));
+    cells.push(btn);
+  }
+  $("cal").replaceChildren(...cells);
+}
+const showMonthOf = (key) => { month = keyToDate(key.slice(0, 8) + "01"); };
+function openPanel(open) {
+  if (open) { showMonthOf(anchor || parisKey(new Date())); paintPicker(); }
+  $("panel").hidden = !open;
+  $("range").setAttribute("aria-expanded", open);
+}
+function pick(key) {
+  anchor = key === parisKey(new Date()) ? null : key;
+  openPanel(false);
+  $("range").focus();
+  load();
+}
+function setView(next) {
+  view = next;
+  try { localStorage.setItem(VIEW_KEY, view); } catch (e) { /* ignore */ }
+  paintPicker();
+  load();
+}
+function stepMonth(n) {
+  month = new Date(Date.UTC(month.getUTCFullYear(), month.getUTCMonth() + n, 1, 12));
+  paintPicker();
+}
+$("range").addEventListener("click", () => openPanel($("panel").hidden));
+$("vday").addEventListener("click", () => setView("day"));
+$("vweek").addEventListener("click", () => setView("week"));
+$("now").addEventListener("click", () => pick(parisKey(new Date())));
+$("prev").addEventListener("click", () => stepMonth(-1));
+$("next").addEventListener("click", () => stepMonth(1));
+document.addEventListener("click", (e) => { if (!$("picker").contains(e.target)) openPanel(false); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("panel").hidden) { openPanel(false); $("range").focus(); }
+});
 
 pruneCache();
 load();
