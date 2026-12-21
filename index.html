@@ -219,7 +219,7 @@ const TZ = "Europe/Paris";
 const API = "https://site.api.espn.com/apis/site/v2/sports/soccer/";
 const STORAGE_KEY = "fixtures:selected:v2";
 const THEME_KEY = "fixtures:theme";
-const CACHE_PREFIX = "fixtures:cache:v3:";
+const CACHE_PREFIX = "fixtures:cache:v4:";
 
 const dateKeyFmt = new Intl.DateTimeFormat("en-US", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit" });
 // YYYY-MM-DD of a Date in Paris time, built from parts so it doesn't depend on locale formatting quirks
@@ -252,6 +252,8 @@ const SUN = svg('<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2=
 let weekOffset = 0;
 let selected = loadSelection();
 let loadId = 0;
+let timer = 0;                  // next automatic refresh
+let shownMonday = "";
 let weekGames = [];             // every game of the week, all competitions (scores live here, not in the page)
 let currentGames = [];          // the subset shown right now (selected competitions only)
 let visibleKeys = null;         // competitions that have games this week (null until the first load finishes)
@@ -328,15 +330,26 @@ function weekBounds(offset) {
 }
 
 /* ---------- fetching: one request per competition per day, cached ---------- */
-// Responses are cut down to the few fields the page uses and cached in memory and in localStorage.
-// Lifetime depends on how likely the data is to change.
-const memory = new Map(); // "slug|day" -> { t: fetchedAt, p: Promise<events[]> }
+// How long a response stays fresh depends on what is in it.
+const LIVE_EVERY = 5 * 60e3;  // refresh interval while a game is on
+const RETURN_AGE = 60e3;      // live data older than this is refetched on return
+const STALE_AFTER = 6 * 60e3; // live data older than this is never shown
+const IDLE_EVERY = 30 * 60e3;
+const memory = new Map();     // "slug|day" -> { t, ev }
+const inflight = new Map();   // "slug|day" -> Promise
 
-function ttlFor(dayKey) {
-  const today = parisKey(new Date());
-  if (dayKey < today) return 6 * 3600e3;  // past: results won't change
-  if (dayKey > today) return 30 * 60e3;   // future: the schedule rarely changes
-  return 60e3;                            // today: scores move
+const isSettled = (st) => st.cls === "done" || st.cls === "bad" || st.label === "PP" || st.label === "ABD";
+// live, or past kickoff without a final result
+const isUnsettled = (st, kickoff) => !isSettled(st) && (st.state === "in" || kickoff <= Date.now());
+// worth polling: unsettled, and not a fixture the feed left hanging hours ago
+const needsPolling = (st, kickoff) => isUnsettled(st, kickoff) && (st.state === "in" || Date.now() - kickoff < 6 * 3600e3);
+
+function isFresh(entry, comp, dayKey) {
+  const age = Date.now() - entry.t;
+  if (selected.has(comp.key) && entry.ev.some((ev) => needsPolling(statusInfo(ev), parseKickoff(ev.date)))) return age < RETURN_AGE;
+  const diff = (keyToDate(dayKey) - keyToDate(parisKey(new Date()))) / DAY_MS;
+  if (diff < -1) return age < 6 * 3600e3;
+  return age < (diff <= 1 && entry.ev.length ? IDLE_EVERY : 3 * 3600e3);
 }
 
 function slimEvent(ev) {
@@ -345,7 +358,8 @@ function slimEvent(ev) {
   return {
     id: ev.id,
     date: ev.date,
-    status: { type: { name: type.name, description: type.description, state: type.state } },
+    status: { type: { name: type.name, description: type.description, state: type.state },
+      period: ev.status && ev.status.period, clock: ev.status && ev.status.displayClock },
     competitions: [{
       competitors: competitors.map((c) => ({
         homeAway: c.homeAway,
@@ -378,33 +392,30 @@ function pruneCache() { // drop anything older than a day
   } catch (e) { /* ignore */ }
 }
 
-function fetchDay(slug, dayKey) {
-  const key = `${slug}|${dayKey}`;
-  const ttl = ttlFor(dayKey);
-  const now = Date.now();
+function fetchDay(comp, dayKey, keep) {
+  const key = `${comp.slug}|${dayKey}`;
+  const old = memory.get(key) || readCache(key);
+  if (old && (keep || isFresh(old, comp, dayKey))) { memory.set(key, old); return Promise.resolve(old); }
+  if (inflight.has(key)) return inflight.get(key);
 
-  const hit = memory.get(key);
-  if (hit && now - hit.t < ttl) return hit.p;
-
-  const stored = readCache(key);
-  if (stored && now - stored.t < ttl) {
-    const p = Promise.resolve(stored.ev);
-    memory.set(key, { t: stored.t, p });
-    return p;
-  }
-
-  const url = `${API}${slug}/scoreboard?dates=${dayKey.replace(/-/g, "")}`;
-  const p = fetch(url)
+  const url = `${API}${comp.slug}/scoreboard?dates=${dayKey.replace(/-/g, "")}`;
+  const abort = window.AbortController ? new AbortController() : null;
+  const timeout = setTimeout(() => abort && abort.abort(), 15000);
+  const p = fetch(url, { cache: "no-store", signal: abort ? abort.signal : undefined })
     .then((r) => {
       if (!r.ok) throw new Error(`HTTP ${r.status} ${r.statusText} (${url})`);
       return r.json();
     })
-    .then((json) => (json.events || []).map(slimEvent));
-  memory.set(key, { t: now, p });
-  p.then(
-    (ev) => writeCache(key, ev),
-    () => { const m = memory.get(key); if (m && m.p === p) memory.delete(key); } // allow retry on next load
-  );
+    .then((json) => {
+      const entry = { t: Date.now(), ev: (json.events || []).map(slimEvent) };
+      memory.set(key, entry);
+      writeCache(key, entry.ev);
+      return entry;
+    })
+    // on failure keep the fixtures already known, flagged so live data isn't shown as current
+    .catch((error) => { if (old) return { t: old.t, ev: old.ev, error }; throw error; })
+    .finally(() => { clearTimeout(timeout); inflight.delete(key); });
+  inflight.set(key, p);
   return p;
 }
 
@@ -453,7 +464,29 @@ function statusInfo(ev) {
       label = detail = "Live"; full = detailFull = "In progress";
     }
   }
-  return { label, full, detail, detailFull, pens, cls, state: type.state || "" };
+  const period = (ev.status && ev.status.period) || 0;
+  if (cls === "live" && label === "Live" && (period === 1 || period === 2)) label = detail = period + "H";
+  return { label, full, detail, detailFull, pens, cls, state: type.state || "", period,
+    clock: (ev.status && ev.status.clock) || "", paused: /HALFTIME|END_PERIOD/.test(name) };
+}
+
+// "2H 67′". The minute advances locally between refreshes, without any request.
+function liveText(g, code) {
+  const m = /^(\d+)'?(?:\s*\+\s*(\d+))?/.exec(g.status.clock);
+  if (code === "HT" || !m || !["1H", "2H", "ET"].includes(code)) return code;
+  const passed = g.status.paused ? 0 : Math.floor((Date.now() - g.t) / 60e3);
+  const cap = [45, 45, 90, 105, 120][g.status.period] || 120;
+  let min = +m[1], extra = +(m[2] || 0);
+  if (extra) extra += passed; else min += passed;
+  if (!extra && passed && min > cap) return `${code} ${cap}+′`;
+  return `${code} ${min}${extra ? "+" + extra : ""}′`;
+}
+
+// "Updating…" / "Not updated" replace live information that can't be trusted
+function staleLabel(g) {
+  if (!isUnsettled(g.status, g.kickoff)) return null;
+  if (g.checking) return "Updating…";
+  return g.failed || Date.now() - g.t > STALE_AFTER ? "Not updated" : null;
 }
 
 function teamScore(competitors, side, field) {
@@ -469,9 +502,10 @@ function teamName(competitors, side) {
 }
 
 /* ---------- loading ---------- */
-async function load() {
+async function load(only) { // only: limit requests to these "slug|day" keys
   const myId = ++loadId;
   loading = true;
+  clearTimeout(timer);
   const { monday, sunday } = weekBounds(weekOffset);
   const mondayKey = dateToKey(monday);
   const sundayKey = dateToKey(sunday);
@@ -480,7 +514,8 @@ async function load() {
 
   // Nothing is cleared here: the previous week stays on screen (dimmed only if loading is slow)
   // and is swapped for the new one in a single step below.
-  if (hasRendered) $("content").classList.add("busy");
+  // a background refresh of the same week doesn't dim the page
+  if (hasRendered) $("content").classList.toggle("busy", mondayKey !== shownMonday);
   else $("games").replaceChildren(message("Loading games…"));
 
   // ESPN's day boundaries aren't Paris-based: fetch a day on each side of the week, filter below.
@@ -489,7 +524,7 @@ async function load() {
 
   // Every competition is fetched (not only the selected ones) so we know which have no games this week.
   const jobs = COMPETITIONS.flatMap((c) => dayKeys.map((d) => ({ comp: c, day: d })));
-  const results = await Promise.allSettled(jobs.map((j) => fetchDay(j.comp.slug, j.day)));
+  const results = await Promise.allSettled(jobs.map((j) => fetchDay(j.comp, j.day, only && !only.has(`${j.comp.slug}|${j.day}`))));
   if (myId !== loadId) return; // a newer load superseded this one
 
   const games = new Map();
@@ -502,13 +537,18 @@ async function load() {
       failed.add(comp.key);
       return;
     }
-    for (const ev of res.value) {
+    const { t, ev: events, error } = res.value;
+    if (error) {
+      errors.push(`${comp.name} ${jobs[i].day}: ${error.message || error}`);
+      failed.add(comp.key);
+    }
+    for (const ev of events) {
       const kickoff = parseKickoff(ev.date);
       const day = parisKey(kickoff);
       if (day < mondayKey || day > sundayKey) continue;
       const competitors = ((ev.competitions || [])[0] || {}).competitors || [];
       games.set(comp.slug + ev.id, {
-        kickoff, day, comp,
+        kickoff, day, comp, t, failed: !!error, src: jobs[i].day,
         home: teamName(competitors, "home"),
         away: teamName(competitors, "away"),
         status: statusInfo(ev),
@@ -530,7 +570,9 @@ async function load() {
   renderChips();
   render();
   hasRendered = true;
+  shownMonday = mondayKey;
   $("content").classList.remove("busy");
+  schedule();
 }
 
 // Re-draw the list from what is already loaded (used when competitions are toggled: no refetch needed).
@@ -617,7 +659,7 @@ function renderGames(list) {
 }
 
 function hasScore(g) {
-  return (g.status.state === "in" || g.status.state === "post") &&
+  return !staleLabel(g) && (g.status.state === "in" || g.status.state === "post") &&
     g.status.cls !== "warn" && g.status.cls !== "bad" &&
     g.score[0] !== null && g.score[1] !== null;
 }
@@ -626,7 +668,7 @@ function hasScore(g) {
 function revealedDetail(g) {
   const [ph, pa] = g.penalties;
   if (g.status.pens && ph !== null && pa !== null) return `(${ph}–${pa} pens)`;
-  return g.status.detail;
+  return g.status.cls === "live" ? liveText(g, g.status.detail) : g.status.detail;
 }
 
 function revealedFull(g) {
@@ -636,9 +678,12 @@ function revealedFull(g) {
 
 // One pill per game: always shows the status; when a score exists it is also the reveal button.
 function statusControl(g) {
+  const stale = staleLabel(g);
+  const shown = () => (g.status.cls === "live" ? liveText(g, g.status.label) : g.status.label);
   if (!hasScore(g)) {
-    const pill = el("span", "status " + g.status.cls, g.status.label);
-    pill.title = g.status.full;
+    const pill = el("span", "status " + (stale ? "warn" : g.status.cls), stale || shown());
+    pill.title = stale || g.status.full;
+    if (!stale && g.status.cls === "live") painters.set(g.id, () => { pill.textContent = shown(); });
     return pill;
   }
   const btn = el("button", "status " + g.status.cls);
@@ -652,7 +697,7 @@ function statusControl(g) {
     } else {
       const icon = el("span", "icon");
       icon.innerHTML = EYE; // static markup defined above
-      btn.append(icon, document.createTextNode(g.status.label));
+      btn.append(icon, document.createTextNode(shown()));
     }
     btn.title = on ? "Hide score" : "Show score";
     btn.setAttribute("aria-label", `${on ? revealedFull(g) : g.status.full}. ${on ? "Hide" : "Show"} score for ${g.home} vs ${g.away}`);
@@ -662,6 +707,7 @@ function statusControl(g) {
     if (revealed.has(g.id)) revealed.delete(g.id); else revealed.add(g.id);
     paint();
     refreshEyes();
+    refreshRevealed([g]);
   });
   paint();
   return btn;
@@ -710,6 +756,17 @@ function toggleScores(games) {
     if (paint) paint();
   }
   refreshEyes();
+  refreshRevealed(list);
+}
+
+// Revealing a live score refetches it when it's over a minute old.
+function refreshRevealed(games) {
+  if (loading) return; // the load in progress already refetches old live data
+  const old = games.filter((g) => revealed.has(g.id) && g.status.cls === "live" && Date.now() - g.t >= RETURN_AGE);
+  if (!old.length) return;
+  for (const g of old) g.checking = true;
+  render();
+  load(new Set(old.map((g) => `${g.comp.slug}|${g.src}`)));
 }
 
 // Bring the chips' on/off look in line with `selected` without rebuilding them.
@@ -748,6 +805,7 @@ function renderChips() {
       saveSelection();
       syncChips();
       render();
+      load();
     });
     const groupEye = el("button", "eye group-eye");
     groupEye.type = "button";
@@ -767,6 +825,7 @@ function renderChips() {
         syncChips();
         saveSelection();
         render();
+        load();
       });
       chipButtons.set(c.key, b);
 
@@ -784,6 +843,35 @@ function renderChips() {
   syncChips();
   refreshEyes();
 }
+
+/* ---------- automatic refresh: only while the page is visible ---------- */
+function schedule() {
+  clearTimeout(timer);
+  if (document.hidden) return;
+  const now = Date.now();
+  let delay = IDLE_EVERY;
+  for (const g of currentGames) {
+    if (needsPolling(g.status, g.kickoff)) delay = Math.min(delay, g.failed ? 60e3 : g.t + LIVE_EVERY - now);
+    else if (g.kickoff > now && !isSettled(g.status)) delay = Math.min(delay, g.kickoff - now + 15e3);
+  }
+  timer = setTimeout(load, Math.max(delay, 15e3));
+}
+function comeBack() {
+  if (document.hidden) { clearTimeout(timer); return; }
+  if (!hasRendered) return;
+  // hide outdated live information right away, before the new data arrives
+  let outdated = false;
+  for (const g of weekGames) {
+    if (isUnsettled(g.status, g.kickoff) && Date.now() - g.t >= RETURN_AGE) g.checking = outdated = true;
+  }
+  if (outdated) render();
+  load();
+}
+document.addEventListener("visibilitychange", comeBack);
+window.addEventListener("focus", comeBack);
+window.addEventListener("online", comeBack);
+window.addEventListener("pageshow", (e) => { if (e.persisted) comeBack(); });
+setInterval(() => { if (!document.hidden) for (const paint of painters.values()) paint(); }, 30e3);
 
 /* ---------- wiring ---------- */
 $("prev").addEventListener("click", () => { weekOffset--; load(); });
