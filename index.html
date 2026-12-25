@@ -175,780 +175,499 @@
 <main>
   <header>
     <div class="nav" id="picker">
-      <button id="range" type="button" aria-expanded="false" aria-controls="panel"></button>
+      <button id="range" type="button" data-action="panel" aria-controls="panel"></button>
       <div id="panel" role="group" aria-label="Choose a day or week" hidden>
         <div class="row">
-          <div class="seg"><button id="vday" type="button">Day</button><button id="vweek" type="button">Week</button></div>
-          <button id="now" type="button">Today</button>
+          <div class="seg"><button id="vday" type="button" data-action="view" data-arg="day">Day</button><button id="vweek" type="button" data-action="view" data-arg="week">Week</button></div>
+          <button type="button" data-action="today">Today</button>
         </div>
         <div class="row">
-          <button id="prev" type="button" aria-label="Previous month">‹</button>
+          <button type="button" data-action="month" data-arg="-1" aria-label="Previous month">‹</button>
           <strong id="month" aria-live="polite"></strong>
-          <button id="next" type="button" aria-label="Next month">›</button>
+          <button type="button" data-action="month" data-arg="1" aria-label="Next month">›</button>
         </div>
         <div class="cal" id="cal"></div>
       </div>
     </div>
-    <button id="theme" class="eye theme-btn" type="button"></button>
+    <button id="theme" class="eye theme-btn" type="button" data-action="theme"></button>
   </header>
   <p class="intro">Kickoff times in Paris time. Scores stay hidden until you reveal them: tap a game’s status, or the eye next to a day, a group or a competition.</p>
-
   <div id="content">
     <p class="hint" id="hint" hidden>Tap a competition to show or hide it. Tap a group name, such as England or Europe, to show or hide all its competitions.</p>
     <div class="chips" id="chips" role="group" aria-label="Competitions"></div>
     <div id="errors"></div>
     <div id="games" aria-live="polite"></div>
   </div>
-
   <footer>Data from ESPN’s public scoreboard feed, which is unofficial and may change without notice.</footer>
 </main>
-
 <script>
 "use strict";
+/* Data flows one way: feed → records (cached) → state → views → DOM.
+   Events only change the state; render() derives the whole screen from it. */
 
-if (!window.fetch || !window.Intl || !Intl.DateTimeFormat.prototype.formatToParts) {
-  document.getElementById("games").textContent = "This browser is too old to run this page.";
-  throw new Error("Unsupported browser");
-}
-
-const COMPETITIONS = [
-  { key: "pl",         group: "England", slug: "eng.1",               name: "Premier League",        color: "#8e44ad" },
-  { key: "facup",      group: "England", slug: "eng.fa",              name: "FA Cup",                color: "#8e44ad" },
-  { key: "carabao",    group: "England", slug: "eng.league_cup",      name: "Carabao Cup",           color: "#8e44ad" },
-  { key: "shield",     group: "England", slug: "eng.charity",         name: "Community Shield",      color: "#8e44ad" },
-  { key: "laliga",     group: "Spain",   slug: "esp.1",               name: "La Liga",               color: "#e03131" },
-  { key: "copa",       group: "Spain",   slug: "esp.copa_del_rey",    name: "Copa del Rey",          color: "#e03131" },
-  { key: "supercopa",  group: "Spain",   slug: "esp.super_cup",       name: "Supercopa",             color: "#e03131" },
-  { key: "seriea",     group: "Italy",   slug: "ita.1",               name: "Serie A",               color: "#1098ad" },
-  { key: "coppa",      group: "Italy",   slug: "ita.coppa_italia",    name: "Coppa Italia",          color: "#1098ad" },
-  { key: "supercoppa", group: "Italy",   slug: "ita.super_cup",       name: "Supercoppa",            color: "#1098ad" },
-  { key: "bundesliga", group: "Germany", slug: "ger.1",               name: "Bundesliga",            color: "#e67700" },
-  { key: "dfb",        group: "Germany", slug: "ger.dfb_pokal",       name: "DFB-Pokal",             color: "#e67700" },
-  { key: "dfbsuper",   group: "Germany", slug: "ger.super_cup",       name: "DFL-Supercup",          color: "#e67700" },
-  { key: "ligue1",     group: "France",  slug: "fra.1",               name: "Ligue 1",               color: "#37b24d" },
-  { key: "cdf",        group: "France",  slug: "fra.coupe_de_france", name: "Coupe de France",       color: "#37b24d" },
-  { key: "trophee",    group: "France",  slug: "fra.super_cup",       name: "Trophée des Champions", color: "#37b24d" },
-  { key: "ucl",        group: "Europe",  slug: "uefa.champions",      name: "Champions League",      color: "#3b5bdb" },
-  { key: "uel",        group: "Europe",  slug: "uefa.europa",         name: "Europa League",         color: "#fcc419" },
-  { key: "uecl",       group: "Europe",  slug: "uefa.europa.conf",    name: "Conference League",     color: "#c2255c" },
-];
-
+/* ---------- config ---------- */
 const TZ = "Europe/Paris";
 const API = "https://site.api.espn.com/apis/site/v2/sports/soccer/";
-const STORAGE_KEY = "fixtures:selected:v2";
-const THEME_KEY = "fixtures:theme";
-const CACHE_PREFIX = "fixtures:cache:v4:";
+const KEYS = { selected: "fixtures:selected:v2", view: "fixtures:view", theme: "fixtures:theme", cache: "fixtures:cache:v5:" };
+const MINUTE = 60e3, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
+const RETURN_AGE = MINUTE, STALE_AFTER = 6 * MINUTE, LIVE_EVERY = 5 * MINUTE, IDLE_EVERY = 30 * MINUTE;
 
-const dateKeyFmt = new Intl.DateTimeFormat("en-US", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit" });
-// YYYY-MM-DD of a Date in Paris time, built from parts so it doesn't depend on locale formatting quirks
-function parisKey(date) {
-  const p = {};
-  for (const part of dateKeyFmt.formatToParts(date)) p[part.type] = part.value;
-  return p.year + "-" + p.month + "-" + p.day;
+const COMPETITIONS = [
+  ["England", "#8e44ad", "pl eng.1 Premier League", "facup eng.fa FA Cup", "carabao eng.league_cup Carabao Cup", "shield eng.charity Community Shield"],
+  ["Spain", "#e03131", "laliga esp.1 La Liga", "copa esp.copa_del_rey Copa del Rey", "supercopa esp.super_cup Supercopa"],
+  ["Italy", "#1098ad", "seriea ita.1 Serie A", "coppa ita.coppa_italia Coppa Italia", "supercoppa ita.super_cup Supercoppa"],
+  ["Germany", "#e67700", "bundesliga ger.1 Bundesliga", "dfb ger.dfb_pokal DFB-Pokal", "dfbsuper ger.super_cup DFL-Supercup"],
+  ["France", "#37b24d", "ligue1 fra.1 Ligue 1", "cdf fra.coupe_de_france Coupe de France", "trophee fra.super_cup Trophée des Champions"],
+  ["Europe", "#3b5bdb", "ucl uefa.champions Champions League", "uel:#fcc419 uefa.europa Europa League", "uecl:#c2255c uefa.europa.conf Conference League"],
+].flatMap(([group, groupColor, ...rows]) => rows.map((row) => {
+  const [id, slug, ...name] = row.split(" ");
+  const [key, color = groupColor] = id.split(":");
+  return { key, slug, group, color, name: name.join(" ") };
+}));
+
+/* ---------- storage (every access may fail) ---------- */
+const storage = {
+  get(key) { try { return localStorage.getItem(key); } catch { return null; } },
+  set(key, value) { try { value === null ? localStorage.removeItem(key) : localStorage.setItem(key, value); } catch { /* full or blocked */ } },
+  json(key) { try { return JSON.parse(storage.get(key)); } catch { return null; } },
+};
+
+/* ---------- dates: a "day key" is YYYY-MM-DD in Paris ---------- */
+const format = (options, locale = "en-GB") => new Intl.DateTimeFormat(locale, { timeZone: "UTC", ...options });
+const fmt = {
+  parts: format({ timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit" }, "en-US"),
+  time: format({ timeZone: TZ, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }),
+  day: format({ weekday: "long", day: "numeric", month: "long" }),
+  short: format({ day: "numeric", month: "long" }),
+  full: format({ day: "numeric", month: "long", year: "numeric" }),
+  month: format({ month: "long", year: "numeric" }),
+};
+function dayKey(date) {
+  const p = Object.fromEntries(fmt.parts.formatToParts(date).map((x) => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day}`;
 }
-// ESPN sends "2026-12-05T15:00Z" (no seconds): normalise so older Safari parses it reliably
-function parseKickoff(str) {
-  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(:\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/.exec(str);
-  if (!m) return new Date(str);
-  const tz = m[4] === "Z" ? "Z" : (m[4].indexOf(":") === -1 ? m[4].slice(0, 3) + ":" + m[4].slice(3) : m[4]);
-  return new Date(m[1] + "T" + m[2] + (m[3] || ":00") + tz);
-}
-const timeFmt = new Intl.DateTimeFormat("en-GB", { timeZone: TZ, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
-const dayFmt = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", weekday: "long", day: "numeric", month: "long" });
-const shortFmt = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", day: "numeric", month: "long" });
-const shortYearFmt = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", day: "numeric", month: "long", year: "numeric" });
+const fromKey = (key) => new Date(`${key}T12:00:00Z`);
+const toKey = (date) => date.toISOString().slice(0, 10);
+const addDays = (date, n) => new Date(date.getTime() + n * DAY);
+const mondayOf = (date) => addDays(date, -((date.getUTCDay() + 6) % 7));
 
-const $ = (id) => document.getElementById(id);
-const DAY_MS = 864e5;
+/* ---------- match status (labels never give a result away) ---------- */
+const ABBREVIATIONS = [["POSTPONED", "PP"], ["DELAYED", "DLY"], ["SUSPENDED", "SUSP"], ["ABANDONED", "ABD"], ["CANCEL", "CANC"], ["FORFEIT", "FF"], ["SCHEDULED", "Sched"]];
+const PHASES = [[/HALFTIME/, "HT", "Halftime"], [/FIRST HALF|1ST HALF/, "1H", "First half"], [/SECOND HALF|2ND HALF/, "2H", "Second half"]];
 
-const svg = (inner) => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + inner + "</svg>";
-const EYE = svg('<path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/>');
-const EYE_OFF = svg('<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/>');
-const MOON = svg('<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>');
-const SUN = svg('<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>');
-
-const VIEW_KEY = "fixtures:view";
-let view = "week";              // "day" or "week"
-try { if (localStorage.getItem(VIEW_KEY) === "day") view = "day"; } catch (e) { /* ignore */ }
-let anchor = null;              // chosen date "YYYY-MM-DD"; null follows today
-let month = null;               // month shown in the calendar
-let selected = loadSelection();
-let loadId = 0;
-let timer = 0;                  // next automatic refresh
-let shownRange = "";
-let weekGames = [];             // every game of the week, all competitions (scores live here, not in the page)
-let currentGames = [];          // the subset shown right now (selected competitions only)
-let visibleKeys = null;         // competitions that have games this week (null until the first load finishes)
-let chipSig = "";               // which competitions the chips were last built for
-let loading = false;
-let hasRendered = false;        // false until the first load has painted something
-const painters = new Map();      // game id -> function repainting its pill
-const eyeButtons = new Map();    // competition key -> its "all scores" button
-const chipButtons = new Map();   // competition key -> its chip
-const dayEyes = new Map();       // day key -> { btn, items }
-const groupControls = new Map(); // group name -> { toggle, eye, items }
-const revealed = new Set(); // ids of games whose score the person chose to show (this visit only)
-
-/* ---------- theme: system preference by default, manual toggle overrides ---------- */
-const systemDark = window.matchMedia ? matchMedia("(prefers-color-scheme: dark)") : null;
-const systemTheme = () => (systemDark && systemDark.matches ? "dark" : "light");
-const currentTheme = () => (document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light");
-function storedTheme() {
-  try { const t = localStorage.getItem(THEME_KEY); return t === "light" || t === "dark" ? t : null; } catch (e) { return null; }
-}
-function paintThemeButton() {
-  const dark = currentTheme() === "dark";
-  const btn = $("theme");
-  btn.innerHTML = dark ? SUN : MOON;            // shows what a tap switches to
-  const text = dark ? "Switch to light mode" : "Switch to dark mode";
-  btn.title = text;
-  btn.setAttribute("aria-label", text);
-}
-function applyTheme(t) {
-  document.documentElement.setAttribute("data-theme", t);
-  paintThemeButton();
-}
-$("theme").addEventListener("click", () => {
-  const next = currentTheme() === "dark" ? "light" : "dark";
-  applyTheme(next);
-  try {
-    // choosing the system's own theme goes back to following the system
-    if (next === systemTheme()) localStorage.removeItem(THEME_KEY); else localStorage.setItem(THEME_KEY, next);
-  } catch (e) { /* ignore */ }
-});
-if (systemDark) {
-  const onSystemChange = () => { if (!storedTheme()) applyTheme(systemTheme()); };
-  if (systemDark.addEventListener) systemDark.addEventListener("change", onSystemChange);
-  else if (systemDark.addListener) systemDark.addListener(onSystemChange);
-}
-paintThemeButton();
-
-/* ---------- selection (remembered between visits when storage is available) ---------- */
-function loadSelection() {
-  const all = COMPETITIONS.map((c) => c.key);
-  try {
-    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
-    if (Array.isArray(saved)) {
-      const valid = saved.filter((k) => all.includes(k));
-      if (valid.length) return new Set(valid);
-    }
-  } catch (e) { /* storage unavailable: use defaults */ }
-  return new Set(all);
-}
-function saveSelection() {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify([...selected])); } catch (e) { /* ignore */ }
-}
-
-/* ---------- dates ---------- */
-const keyToDate = (key) => new Date(key + "T12:00:00Z");
-const dateToKey = (d) => d.toISOString().slice(0, 10);
-
-const mondayOf = (d) => new Date(d.getTime() - ((d.getUTCDay() + 6) % 7) * DAY_MS);
-function bounds() {
-  const day = keyToDate(anchor || parisKey(new Date()));
-  if (view === "day") return { from: day, to: day };
-  const from = mondayOf(day);
-  return { from, to: new Date(from.getTime() + 6 * DAY_MS) };
-}
-const period = () => (view === "week" ? "this week" : "on this day");
-
-/* ---------- fetching: one request per competition per day, cached ---------- */
-// How long a response stays fresh depends on what is in it.
-const LIVE_EVERY = 5 * 60e3;  // refresh interval while a game is on
-const RETURN_AGE = 60e3;      // live data older than this is refetched on return
-const STALE_AFTER = 6 * 60e3; // live data older than this is never shown
-const IDLE_EVERY = 30 * 60e3;
-const memory = new Map();     // "slug|day" -> { t, ev }
-const inflight = new Map();   // "slug|day" -> Promise
-
-const isSettled = (st) => st.cls === "done" || st.cls === "bad" || st.label === "PP" || st.label === "ABD";
-// live, or past kickoff without a final result
-const isUnsettled = (st, kickoff) => !isSettled(st) && (st.state === "in" || kickoff <= Date.now());
-// worth polling: unsettled, and not a fixture the feed left hanging hours ago
-const needsPolling = (st, kickoff) => isUnsettled(st, kickoff) && (st.state === "in" || Date.now() - kickoff < 6 * 3600e3);
-
-function isFresh(entry, comp, dayKey) {
-  const age = Date.now() - entry.t;
-  if (selected.has(comp.key) && entry.ev.some((ev) => needsPolling(statusInfo(ev), parseKickoff(ev.date)))) return age < RETURN_AGE;
-  const diff = (keyToDate(dayKey) - keyToDate(parisKey(new Date()))) / DAY_MS;
-  if (diff < -1) return age < 6 * 3600e3;
-  return age < (diff <= 1 && entry.ev.length ? IDLE_EVERY : 3 * 3600e3);
-}
-
-function slimEvent(ev) {
-  const type = (ev.status && ev.status.type) || {};
-  const competitors = ((ev.competitions || [])[0] || {}).competitors || [];
-  return {
-    id: ev.id,
-    date: ev.date,
-    status: { type: { name: type.name, description: type.description, state: type.state },
-      period: ev.status && ev.status.period, clock: ev.status && ev.status.displayClock },
-    competitions: [{
-      competitors: competitors.map((c) => ({
-        homeAway: c.homeAway,
-        score: c.score,
-        shootoutScore: c.shootoutScore,
-        team: { displayName: c.team && c.team.displayName, name: c.team && c.team.name },
-      })),
-    }],
-  };
-}
-
-function readCache(key) {
-  try {
-    const o = JSON.parse(localStorage.getItem(CACHE_PREFIX + key));
-    return o && Array.isArray(o.ev) ? o : null;
-  } catch (e) { return null; }
-}
-function writeCache(key, ev) {
-  try { localStorage.setItem(CACHE_PREFIX + key, JSON.stringify({ t: Date.now(), ev })); } catch (e) { /* full or unavailable */ }
-}
-function pruneCache() { // drop anything older than a day
-  try {
-    localStorage.removeItem("fixtures:rangeMode"); // left over from an earlier version
-    for (const k of Object.keys(localStorage)) {
-      if (k.indexOf("fixtures:cache:") !== 0) continue;
-      let old = k.indexOf(CACHE_PREFIX) !== 0;
-      if (!old) { try { old = Date.now() - JSON.parse(localStorage.getItem(k)).t > DAY_MS; } catch (e) { old = true; } }
-      if (old) localStorage.removeItem(k);
-    }
-  } catch (e) { /* ignore */ }
-}
-
-function fetchDay(comp, dayKey, keep) {
-  const key = `${comp.slug}|${dayKey}`;
-  const old = memory.get(key) || readCache(key);
-  if (old && (keep || isFresh(old, comp, dayKey))) { memory.set(key, old); return Promise.resolve(old); }
-  if (inflight.has(key)) return inflight.get(key);
-
-  const url = `${API}${comp.slug}/scoreboard?dates=${dayKey.replace(/-/g, "")}`;
-  const abort = window.AbortController ? new AbortController() : null;
-  const timeout = setTimeout(() => abort && abort.abort(), 15000);
-  const p = fetch(url, { cache: "no-store", signal: abort ? abort.signal : undefined })
-    .then((r) => {
-      if (!r.ok) throw new Error(`HTTP ${r.status} ${r.statusText} (${url})`);
-      return r.json();
-    })
-    .then((json) => {
-      const entry = { t: Date.now(), ev: (json.events || []).map(slimEvent) };
-      memory.set(key, entry);
-      writeCache(key, entry.ev);
-      return entry;
-    })
-    // on failure keep the fixtures already known, flagged so live data isn't shown as current
-    .catch((error) => { if (old) return { t: old.t, ev: old.ev, error }; throw error; })
-    .finally(() => { clearTimeout(timeout); inflight.delete(key); });
-  inflight.set(key, p);
-  return p;
-}
-
-/* ---------- status styling (never reads scores) ---------- */
-// ESPN's wording can give the result away ("After Extra Time", "After Penalties", "End of Regulation").
-// `label` (short) and `full` (long, for tooltips and screen readers) are always spoiler-free and are what
-// the page shows; `detail`/`detailFull` keep the real outcome in memory until the person asks for the score.
-function statusInfo(ev) {
-  const type = (ev.status && ev.status.type) || {};
-  const name = (type.name || "").toUpperCase();
-  const text = (name + " " + (type.description || "")).toUpperCase();
-  const original = type.description || "Unknown";
-  let label = original, full = original, detail = original, detailFull = original;
-  let cls = "";
-  let pens = false;
-  if (/POSTPONED|DELAYED|SUSPENDED|ABANDONED/.test(name)) cls = "warn";
-  else if (/CANCEL|FORFEIT/.test(name)) cls = "bad";
-  else if (type.state === "in") cls = "live";
-  else if (type.state === "post") cls = "done";
-
-  // Abbreviations for everything that isn't a finished or live game (full wording stays in the tooltip)
-  if (cls === "warn" || cls === "bad" || cls === "") {
-    const ab = /POSTPONED/.test(text) ? "PP" : /DELAYED/.test(text) ? "DLY" : /SUSPENDED/.test(text) ? "SUSP"
-      : /ABANDONED/.test(text) ? "ABD" : /CANCEL/.test(text) ? "CANC" : /FORFEIT/.test(text) ? "FF"
-      : /SCHEDULED/.test(text) ? "Sched" : null;
-    if (ab) label = detail = ab;
-  }
+function statusOf({ state, type, description, period, clock }) {
+  const name = type.toUpperCase();
+  const text = `${name} ${description.toUpperCase()}`;
+  const cls = /POSTPONED|DELAYED|SUSPENDED|ABANDONED/.test(name) ? "warn"
+    : /CANCEL|FORFEIT/.test(name) ? "bad"
+    : state === "in" ? "live" : state === "post" ? "done" : "";
+  const status = { cls, state, period, clock, label: description, full: description, detail: description, detailFull: description,
+    pens: false, paused: /HALFTIME|END_PERIOD/.test(name) };
+  const set = (label, full = status.full) => Object.assign(status, { label, detail: label, full, detailFull: full });
 
   if (cls === "done") {
-    pens = /PENALT|SHOOTOUT|_PEN\b/.test(text);
-    const aet = /EXTRA TIME|_AET\b/.test(text);
-    label = "FT"; full = "Full time";
-    detail = pens ? "PEN" : aet ? "AET" : "FT";
-    detailFull = pens ? "After penalties" : aet ? "After extra time" : "Full time";
+    status.pens = /PENALT|SHOOTOUT|_PEN\b/.test(text);
+    const extra = /EXTRA TIME|_AET\b/.test(text);
+    Object.assign(status, { label: "FT", full: "Full time",
+      detail: status.pens ? "PEN" : extra ? "AET" : "FT",
+      detailFull: status.pens ? "After penalties" : extra ? "After extra time" : "Full time" });
   } else if (cls === "live") {
     if (/EXTRA|SHOOTOUT|PENALT|REGULATION/.test(text)) {
-      label = "Live"; full = "In progress";          // label stays spoiler-free; detail has the real phase
-      detail = /SHOOTOUT|PENALT/.test(text) ? "PEN" : /REGULATION/.test(text) ? "EOR" : "ET";
-    } else if (/HALFTIME/.test(text)) {
-      label = detail = "HT"; full = detailFull = "Halftime";
-    } else if (/FIRST HALF|1ST HALF/.test(text)) {
-      label = detail = "1H"; full = detailFull = "First half";
-    } else if (/SECOND HALF|2ND HALF/.test(text)) {
-      label = detail = "2H"; full = detailFull = "Second half";
-    } else if (/^IN PROGRESS$/.test(original.toUpperCase())) {
-      label = detail = "Live"; full = detailFull = "In progress";
+      Object.assign(status, { label: "Live", full: "In progress",
+        detail: /SHOOTOUT|PENALT/.test(text) ? "PEN" : /REGULATION/.test(text) ? "EOR" : "ET" });
+    } else {
+      const phase = PHASES.find(([pattern]) => pattern.test(text));
+      if (phase) set(phase[1], phase[2]);
+      else if (description.toUpperCase() === "IN PROGRESS") set("Live", "In progress");
+      if (status.label === "Live" && (period === 1 || period === 2)) set(`${period}H`);
     }
+  } else {
+    const match = ABBREVIATIONS.find(([word]) => text.includes(word));
+    if (match) set(match[1]);
   }
-  const period = (ev.status && ev.status.period) || 0;
-  if (cls === "live" && label === "Live" && (period === 1 || period === 2)) label = detail = period + "H";
-  return { label, full, detail, detailFull, pens, cls, state: type.state || "", period,
-    clock: (ev.status && ev.status.clock) || "", paused: /HALFTIME|END_PERIOD/.test(name) };
+  return status;
 }
 
-// "2H 67′". The minute advances locally between refreshes, without any request.
-function liveText(g, code) {
-  const m = /^(\d+)'?(?:\s*\+\s*(\d+))?/.exec(g.status.clock);
-  if (code === "HT" || !m || !["1H", "2H", "ET"].includes(code)) return code;
-  const passed = g.status.paused ? 0 : Math.floor((Date.now() - g.t) / 60e3);
-  const cap = [45, 45, 90, 105, 120][g.status.period] || 120;
-  let min = +m[1], extra = +(m[2] || 0);
-  if (extra) extra += passed; else min += passed;
-  if (!extra && passed && min > cap) return `${code} ${cap}+′`;
-  return `${code} ${min}${extra ? "+" + extra : ""}′`;
+const isSettled = ({ cls, label }) => cls === "done" || cls === "bad" || label === "PP" || label === "ABD";
+const isUnsettled = (status, kickoff) => !isSettled(status) && (status.state === "in" || kickoff <= Date.now());
+const needsPolling = (status, kickoff) => isUnsettled(status, kickoff) && (status.state === "in" || Date.now() - kickoff < 6 * HOUR);
+
+/* ---------- feed and cache ---------- */
+const memory = new Map();   // "slug|day" → { t, records }
+const inflight = new Map(); // "slug|day" → Promise
+
+function toRecord(event) {
+  const type = event.status?.type ?? {};
+  const competitors = event.competitions?.[0]?.competitors ?? [];
+  const side = (homeAway) => {
+    const c = competitors.find((x) => x.homeAway === homeAway);
+    const value = (v) => (v == null || v === "" ? null : String(v));
+    return { name: c?.team?.displayName || c?.team?.name || "?", score: value(c?.score), pens: value(c?.shootoutScore) };
+  };
+  return { id: event.id, date: event.date, state: type.state ?? "", type: type.name ?? "", description: type.description || "Unknown",
+    period: event.status?.period ?? 0, clock: event.status?.displayClock ?? "", home: side("home"), away: side("away") };
 }
 
-// "Updating…" / "Not updated" replace live information that can't be trusted
-function staleLabel(g) {
-  if (!isUnsettled(g.status, g.kickoff)) return null;
-  if (g.checking) return "Updating…";
-  return g.failed || Date.now() - g.t > STALE_AFTER ? "Not updated" : null;
+function isFresh(entry, competition, day) {
+  const age = Date.now() - entry.t;
+  if (state.selected.has(competition.key) && entry.records.some((r) => needsPolling(statusOf(r), new Date(r.date)))) return age < RETURN_AGE;
+  const distance = (fromKey(day) - fromKey(dayKey(new Date()))) / DAY;
+  if (distance < -1) return age < 6 * HOUR;
+  return age < (distance <= 1 && entry.records.length ? IDLE_EVERY : 3 * HOUR);
 }
 
-function teamScore(competitors, side, field) {
-  const c = competitors.find((x) => x.homeAway === side);
-  const v = c ? c[field || "score"] : undefined;
-  return v !== undefined && v !== null && v !== "" ? String(v) : null;
+// Resolves to { t, records, error? }. A failed refresh falls back to what is already known.
+function fetchDay(competition, day, keep) {
+  const key = `${competition.slug}|${day}`;
+  const stored = memory.get(key) ?? storage.json(KEYS.cache + key);
+  const old = Array.isArray(stored?.records) ? stored : null;
+  if (old && (keep || isFresh(old, competition, day))) { memory.set(key, old); return Promise.resolve(old); }
+  if (inflight.has(key)) return inflight.get(key);
+
+  const url = `${API}${competition.slug}/scoreboard?dates=${day.replaceAll("-", "")}`;
+  const request = fetch(url, { cache: "no-store", signal: AbortSignal.timeout(15e3) })
+    .then(async (response) => {
+      if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText} (${url})`);
+      const entry = { t: Date.now(), records: ((await response.json()).events ?? []).map(toRecord) };
+      memory.set(key, entry);
+      storage.set(KEYS.cache + key, JSON.stringify(entry));
+      return entry;
+    })
+    .catch((error) => ({ t: old?.t ?? 0, records: old?.records ?? [], error }))
+    .finally(() => inflight.delete(key));
+  inflight.set(key, request);
+  return request;
 }
 
-function teamName(competitors, side) {
-  const c = competitors.find((x) => x.homeAway === side);
-  const t = (c && c.team) || {};
-  return t.displayName || t.name || "?";
-}
-
-/* ---------- loading ---------- */
-async function load(only) { // only: limit requests to these "slug|day" keys
-  const myId = ++loadId;
-  loading = true;
-  clearTimeout(timer);
-  const { from, to } = bounds();
-  const fromKey = dateToKey(from);
-  const toKey = dateToKey(to);
-  const rangeKey = fromKey + toKey;
-
-  $("range").textContent = view === "day" ? `${dayFmt.format(from)} ${from.getUTCFullYear()}`
-    : `${from.getUTCMonth() === to.getUTCMonth() ? from.getUTCDate() : shortFmt.format(from)} – ${shortYearFmt.format(to)}`;
-
-  // Nothing is cleared here: the previous week stays on screen (dimmed only if loading is slow)
-  // and is swapped for the new one in a single step below.
-  // a background refresh of the same dates doesn't dim the page
-  if (hasRendered) $("content").classList.toggle("busy", rangeKey !== shownRange);
-  else $("games").replaceChildren(message("Loading games…"));
-
-  // ESPN's day boundaries aren't Paris-based: fetch a day on each side of the range, filter below.
-  const dayKeys = [];
-  for (let t = from.getTime() - DAY_MS; t <= to.getTime() + DAY_MS; t += DAY_MS) dayKeys.push(dateToKey(new Date(t)));
-
-  // Every competition is fetched (not only the selected ones) so we know which have no games this week.
-  const jobs = COMPETITIONS.flatMap((c) => dayKeys.map((d) => ({ comp: c, day: d })));
-  const results = await Promise.allSettled(jobs.map((j) => fetchDay(j.comp, j.day, only && !only.has(`${j.comp.slug}|${j.day}`))));
-  if (myId !== loadId) return; // a newer load superseded this one
-
-  const games = new Map();
-  const errors = [];
-  const failed = new Set(); // competitions whose request failed: their emptiness is unknown
-  results.forEach((res, i) => {
-    const comp = jobs[i].comp;
-    if (res.status === "rejected") {
-      errors.push(`${comp.name} ${jobs[i].day}: ${res.reason.message || res.reason}`);
-      failed.add(comp.key);
-      return;
+function pruneCache() {
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith("fixtures:cache:")) continue;
+      if (!key.startsWith(KEYS.cache) || !(Date.now() - storage.json(key)?.t < DAY)) storage.set(key, null);
     }
-    const { t, ev: events, error } = res.value;
-    if (error) {
-      errors.push(`${comp.name} ${jobs[i].day}: ${error.message || error}`);
-      failed.add(comp.key);
-    }
-    for (const ev of events) {
-      const kickoff = parseKickoff(ev.date);
-      const day = parisKey(kickoff);
-      if (day < fromKey || day > toKey) continue;
-      const competitors = ((ev.competitions || [])[0] || {}).competitors || [];
-      games.set(comp.slug + ev.id, {
-        kickoff, day, comp, t, failed: !!error, src: jobs[i].day,
-        home: teamName(competitors, "home"),
-        away: teamName(competitors, "away"),
-        status: statusInfo(ev),
-        // kept in memory only: nothing is written to the page until the person asks for it
-        score: [teamScore(competitors, "home"), teamScore(competitors, "away")],
-        penalties: [teamScore(competitors, "home", "shootoutScore"), teamScore(competitors, "away", "shootoutScore")],
-        id: comp.slug + ev.id,
-      });
+  } catch { /* storage blocked */ }
+}
+
+/* ---------- state ---------- */
+function savedSelection() {
+  const all = COMPETITIONS.map((c) => c.key);
+  const saved = storage.json(KEYS.selected);
+  const valid = Array.isArray(saved) ? saved.filter((key) => all.includes(key)) : [];
+  return new Set(valid.length ? valid : all);
+}
+
+const state = {
+  view: storage.get(KEYS.view) === "day" ? "day" : "week",
+  anchor: null,          // chosen day key; null follows today
+  month: null,           // first day of the month shown in the calendar
+  panel: false,
+  selected: savedSelection(),
+  revealed: new Set(),   // game ids, for this visit only
+  checking: new Set(),   // game ids being re-verified
+  data: null,            // { range, games, visible, errors, total }
+  loading: false,
+};
+
+/* ---------- selectors ---------- */
+function bounds() {
+  const day = fromKey(state.anchor ?? dayKey(new Date()));
+  const from = state.view === "week" ? mondayOf(day) : day;
+  const to = state.view === "week" ? addDays(from, 6) : from;
+  return { from, to, first: toKey(from), last: toKey(to), id: toKey(from) + toKey(to) };
+}
+const period = () => (state.view === "week" ? "this week" : "on this day");
+const shownGames = () => (state.data?.games ?? []).filter((g) => state.selected.has(g.competition.key));
+const isRevealed = (game) => state.revealed.has(game.id);
+
+// Replaces live information that can't be trusted.
+function staleLabel(game) {
+  if (!isUnsettled(game.status, game.kickoff)) return null;
+  if (state.checking.has(game.id)) return "Updating…";
+  return game.failed || Date.now() - game.fetchedAt > STALE_AFTER ? "Not updated" : null;
+}
+const hasScore = (g) => !staleLabel(g) && (g.status.state === "in" || g.status.state === "post") &&
+  g.status.cls !== "warn" && g.status.cls !== "bad" && g.home.score !== null && g.away.score !== null;
+
+// "2H 67′": the minute advances locally between refreshes.
+function liveText(game, code) {
+  const { clock, paused, period: half } = game.status;
+  const match = /^(\d+)'?(?:\s*\+\s*(\d+))?/.exec(clock);
+  if (!match || !["1H", "2H", "ET"].includes(code)) return code;
+  const passed = paused ? 0 : Math.floor((Date.now() - game.fetchedAt) / MINUTE);
+  const cap = [45, 45, 90, 105, 120][half] ?? 120;
+  let minute = Number(match[1]), extra = Number(match[2] ?? 0);
+  if (extra) extra += passed; else minute += passed;
+  if (!extra && passed && minute > cap) return `${code} ${cap}+′`;
+  return `${code} ${minute}${extra ? `+${extra}` : ""}′`;
+}
+
+/* ---------- templating: values are escaped unless already markup ---------- */
+const escape = (value) => String(value).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const fill = (v) => (Array.isArray(v) ? v.map(fill).join("") : v?.raw ?? (v == null ? "" : escape(v)));
+const html = (strings, ...values) => ({ raw: strings.reduce((out, s, i) => out + fill(values[i - 1]) + s) });
+
+const icon = (paths) => ({ raw: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>` });
+const ICONS = {
+  eye: icon('<path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/>'),
+  eyeOff: icon('<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/>'),
+  moon: icon('<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>'),
+  sun: icon('<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>'),
+};
+
+/* ---------- views ---------- */
+const SCOPES = { day: (g, v) => g.day === v, group: (g, v) => g.competition.group === v, competition: (g, v) => g.competition.key === v };
+const inScope = (scope) => {
+  const [kind, value] = scope.split(":");
+  return shownGames().filter((g) => SCOPES[kind](g, value));
+};
+
+// The one "show/hide all scores" button, used by days, groups and competitions.
+function eyeView(scope, what, when = period(), className = "") {
+  const scored = inScope(scope).filter(hasScore);
+  const all = scored.length > 0 && scored.every(isRevealed);
+  const label = `${all ? "Hide" : "Show"} all ${[what, "scores", when].filter(Boolean).join(" ")}`;
+  return html`<button type="button" class="eye ${className}" data-action="eye" data-arg="${scope}" aria-pressed="${all}" aria-label="${label}" title="${label}" style="visibility:${scored.length ? "visible" : "hidden"}">${all ? ICONS.eyeOff : ICONS.eye}</button>`;
+}
+
+function chipsView() {
+  const visible = COMPETITIONS.filter((c) => state.data.visible.has(c.key));
+  return [...new Set(visible.map((c) => c.group))].map((group) => {
+    const items = visible.filter((c) => c.group === group);
+    const on = items.filter((c) => state.selected.has(c.key)).length;
+    return html`<div class="group"><div class="group-head"><button type="button" class="group-toggle" data-action="group" data-arg="${group}" aria-pressed="${on === 0 ? "false" : on === items.length ? "true" : "mixed"}" title="Select or deselect all ${group} competitions">${group}</button>${eyeView(`group:${group}`, group)}</div>${items.map((c) => html`<span class="chip-wrap"><button type="button" class="chip" style="--c:${c.color}" data-action="competition" data-arg="${c.key}" aria-pressed="${state.selected.has(c.key)}"><span class="dot"></span>${c.name}</button>${eyeView(`competition:${c.key}`, c.name)}</span>`)}</div>`;
+  });
+}
+
+function statusView(game) {
+  const { status, home, away } = game;
+  const stale = staleLabel(game);
+  const label = status.cls === "live" ? liveText(game, status.label) : status.label;
+  if (!hasScore(game)) return html`<span class="status ${stale ? "warn" : status.cls}" title="${stale ?? status.full}">${stale ?? label}</span>`;
+
+  const on = isRevealed(game);
+  const shootout = status.pens && home.pens !== null && away.pens !== null;
+  const detail = shootout ? `(${home.pens}–${away.pens} pens)` : status.cls === "live" ? liveText(game, status.detail) : status.detail;
+  const spoken = !on ? status.full : shootout ? `${status.detailFull}, ${home.pens} to ${away.pens}` : status.detailFull;
+  const verb = on ? "Hide" : "Show";
+  return html`<button type="button" class="status ${status.cls}" data-action="score" data-arg="${game.id}" aria-pressed="${on}" title="${verb} score" aria-label="${spoken}. ${verb} score for ${home.name} vs ${away.name}">${on
+    ? html`<span class="score">${home.score} – ${away.score}</span>${detail}`
+    : html`<span class="icon">${ICONS.eye}</span>${label}`}</button>`;
+}
+
+const messageView = (text) => html`<p class="message">${text}</p>`;
+
+function gamesView() {
+  if (!state.data) return messageView("Loading games…");
+  if (!state.data.visible.size) return messageView(`No games ${period()} in any of these competitions.`);
+  if (!state.selected.size) return messageView("No competition selected. Turn on at least one above.");
+  const games = shownGames();
+  if (!games.length) return messageView(`No games ${period()} for the selected competitions.`);
+  const today = dayKey(new Date());
+  return [...new Set(games.map((g) => g.day))].map((day) => {
+    const title = fmt.day.format(fromKey(day));
+    return html`<section class="day"><h2>${title}${day === today ? html`<span class="today">Today</span>` : ""}${eyeView(`day:${day}`, "", `on ${title}`, "day-eye")}</h2><ul>${games.filter((g) => g.day === day).map((g) => html`<li class="game"><span class="time">${fmt.time.format(g.kickoff)}</span><span class="teams">${g.home.name}<span class="vs">vs</span>${g.away.name}</span><span class="comp"><span class="dot" style="--c:${g.competition.color}"></span>${g.competition.name}</span>${statusView(g)}</li>`)}</ul></section>`;
+  });
+}
+
+function errorsView() {
+  const { errors = [], total } = state.data ?? {};
+  return errors.length ? html`<details class="error"><summary>${errors.length} of ${total} requests failed, so some games may be missing.</summary><pre>${errors.join("\n")}</pre></details>` : "";
+}
+
+function calendarView() {
+  const { first, last } = bounds();
+  const today = dayKey(new Date());
+  const month = state.month.getUTCMonth();
+  const end = new Date(Date.UTC(state.month.getUTCFullYear(), month + 1, 0, 12));
+  const cells = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].map((d) => html`<span>${d}</span>`);
+  for (let d = mondayOf(state.month); d <= end || d.getUTCDay() !== 1; d = addDays(d, 1)) {
+    const key = toKey(d);
+    cells.push(html`<button type="button" class="${d.getUTCMonth() !== month ? "other" : ""} ${key === today ? "is-today" : ""}" data-action="pick" data-arg="${key}" aria-label="${fmt.day.format(d)}" aria-pressed="${key >= first && key <= last}">${d.getUTCDate()}</button>`);
+  }
+  return cells;
+}
+
+/* ---------- DOM patching: update in place so focus and open details survive ---------- */
+function morph(current, next) {
+  const old = [...current.childNodes], fresh = [...next.childNodes];
+  fresh.forEach((node, i) => {
+    const target = old[i];
+    if (!target) current.append(node);
+    else if (target.nodeName !== node.nodeName) target.replaceWith(node);
+    else if (node.nodeType === Node.TEXT_NODE) { if (target.data !== node.data) target.data = node.data; }
+    else if (node.nodeType === Node.ELEMENT_NODE) {
+      for (const { name } of [...target.attributes]) if (name !== "open" && !node.hasAttribute(name)) target.removeAttribute(name);
+      for (const { name, value } of node.attributes) if (target.getAttribute(name) !== value) target.setAttribute(name, value);
+      morph(target, node);
     }
   });
+  old.slice(fresh.length).forEach((node) => node.remove());
+}
+const $ = (id) => document.getElementById(id);
+function patch(id, view) {
+  const template = document.createElement("template");
+  template.innerHTML = fill(view);
+  morph($(id), template.content);
+}
 
-  weekGames = [...games.values()].sort((a, b) => a.kickoff - b.kickoff);
-  const withGames = new Set(weekGames.map((g) => g.comp.key));
-  visibleKeys = new Set(COMPETITIONS.filter((c) => withGames.has(c.key) || failed.has(c.key)).map((c) => c.key));
+function render() {
+  const { from, to, id } = bounds();
+  patch("range", state.view === "day" ? `${fmt.day.format(from)} ${from.getUTCFullYear()}`
+    : `${from.getUTCMonth() === to.getUTCMonth() ? from.getUTCDate() : fmt.short.format(from)} – ${fmt.full.format(to)}`);
+  $("range").setAttribute("aria-expanded", state.panel);
+  $("panel").hidden = !state.panel;
+  if (state.panel) {
+    $("vday").setAttribute("aria-pressed", state.view === "day");
+    $("vweek").setAttribute("aria-pressed", state.view === "week");
+    patch("month", fmt.month.format(state.month));
+    patch("cal", calendarView());
+  }
+  const dark = document.documentElement.dataset.theme === "dark";
+  const themeLabel = dark ? "Switch to light mode" : "Switch to dark mode";
+  patch("theme", dark ? ICONS.sun : ICONS.moon);
+  $("theme").title = themeLabel;
+  $("theme").setAttribute("aria-label", themeLabel);
 
-  // One synchronous swap: errors, chips and list change together, so the browser paints a single update.
-  renderErrors(errors, jobs.length);
-  loading = false;
-  renderChips();
+  $("content").classList.toggle("busy", Boolean(state.data) && state.data.range !== id);
+  $("hint").hidden = !state.data?.visible.size;
+  patch("chips", state.data ? chipsView() : "");
+  patch("errors", errorsView());
+  patch("games", gamesView());
+}
+
+/* ---------- loading and refresh ---------- */
+let loadId = 0, timer = 0;
+
+async function load(only) { // only: the "slug|day" keys allowed to hit the network
+  const id = ++loadId;
+  state.loading = true;
+  clearTimeout(timer);
   render();
-  hasRendered = true;
-  shownRange = rangeKey;
-  $("content").classList.remove("busy");
+  const range = bounds();
+  // The feed's days aren't Paris days: ask for one extra on each side.
+  const days = [];
+  for (let d = addDays(range.from, -1); d <= addDays(range.to, 1); d = addDays(d, 1)) days.push(toKey(d));
+  // All competitions, so that those without games can be left out.
+  const jobs = COMPETITIONS.flatMap((competition) => days.map((day) => ({ competition, day })));
+  const results = await Promise.all(jobs.map(({ competition, day }) =>
+    fetchDay(competition, day, only && !only.has(`${competition.slug}|${day}`))));
+  if (id !== loadId) return; // superseded
+
+  const games = new Map(), errors = [], visible = new Set();
+  results.forEach(({ t, records, error }, i) => {
+    const { competition, day: source } = jobs[i];
+    if (error) { errors.push(`${competition.name} ${source}: ${error.message}`); visible.add(competition.key); }
+    for (const record of records) {
+      const kickoff = new Date(record.date);
+      const day = dayKey(kickoff);
+      if (day < range.first || day > range.last) continue;
+      const gameId = competition.slug + record.id;
+      visible.add(competition.key);
+      games.set(gameId, { id: gameId, competition, kickoff, day, source, fetchedAt: t, failed: Boolean(error),
+        status: statusOf(record), home: record.home, away: record.away });
+    }
+  });
+  state.data = { range: range.id, games: [...games.values()].sort((a, b) => a.kickoff - b.kickoff), visible, errors, total: jobs.length };
+  state.loading = false;
+  state.checking.clear();
+  render();
   schedule();
 }
 
-// Re-draw the list from what is already loaded (used when competitions are toggled: no refetch needed).
-function render() {
-  currentGames = weekGames.filter((g) => selected.has(g.comp.key));
-  const root = $("games");
-  if (visibleKeys && visibleKeys.size === 0) {
-    root.replaceChildren(message(`No games ${period()} in any of these competitions.`));
-  } else if (!selected.size) {
-    root.replaceChildren(message("No competition selected. Turn on at least one above."));
-  } else {
-    renderGames(currentGames);
-  }
-  refreshEyes();
-}
-
-/* ---------- rendering ---------- */
-function el(tag, className, text) {
-  const e = document.createElement(tag);
-  if (className) e.className = className;
-  if (text !== undefined) e.textContent = text;
-  return e;
-}
-function message(text) { return el("p", "message", text); }
-
-function renderErrors(errors, total) {
-  const box = $("errors");
-  if (!errors.length) { box.replaceChildren(); return; }
-  const wrap = el("details", "error");
-  wrap.append(el("summary", "", `${errors.length} of ${total} requests failed, so some games may be missing.`));
-  wrap.append(el("pre", "", errors.join("\n")));
-  box.replaceChildren(wrap);
-}
-
-function renderGames(list) {
-  const root = $("games");
-  painters.clear();
-  dayEyes.clear();
-  if (!list.length) {
-    root.replaceChildren(message(`No games ${period()} for the selected competitions.`));
-    return;
-  }
-  const frag = document.createDocumentFragment(); // built off-screen, attached once
-  const todayKey = parisKey(new Date());
-  const byDay = new Map();
-  for (const g of list) {
-    if (!byDay.has(g.day)) byDay.set(g.day, []);
-    byDay.get(g.day).push(g);
-  }
-  for (const [day, items] of byDay) {
-    const section = el("section", "day");
-    const h2 = el("h2", "", dayFmt.format(keyToDate(day)));
-    if (day === todayKey) h2.append(el("span", "today", "Today"));
-
-    const dayEye = el("button", "eye day-eye");
-    dayEye.type = "button";
-    dayEye.addEventListener("click", () => toggleScores(items));
-    dayEyes.set(day, { btn: dayEye, items });
-    h2.append(dayEye);
-    section.append(h2);
-
-    const ul = el("ul");
-    for (const g of items) {
-      const li = el("li", "game");
-      li.append(el("span", "time", timeFmt.format(g.kickoff)));
-
-      const teams = el("span", "teams");
-      teams.append(document.createTextNode(g.home), el("span", "vs", "vs"), document.createTextNode(g.away));
-      li.append(teams);
-
-      const comp = el("span", "comp");
-      const dot = el("span", "dot");
-      dot.style.setProperty("--c", g.comp.color);
-      comp.append(dot, document.createTextNode(g.comp.name));
-      li.append(comp);
-
-      li.append(statusControl(g));
-      ul.append(li);
-    }
-    section.append(ul);
-    frag.append(section);
-  }
-  root.replaceChildren(frag);
-}
-
-function hasScore(g) {
-  return !staleLabel(g) && (g.status.state === "in" || g.status.state === "post") &&
-    g.status.cls !== "warn" && g.status.cls !== "bad" &&
-    g.score[0] !== null && g.score[1] !== null;
-}
-
-// Text shown next to the score once revealed: the real outcome, with the shootout score when ESPN provides it.
-function revealedDetail(g) {
-  const [ph, pa] = g.penalties;
-  if (g.status.pens && ph !== null && pa !== null) return `(${ph}–${pa} pens)`;
-  return g.status.cls === "live" ? liveText(g, g.status.detail) : g.status.detail;
-}
-
-function revealedFull(g) {
-  const [ph, pa] = g.penalties;
-  return g.status.pens && ph !== null && pa !== null ? `${g.status.detailFull}, ${ph} to ${pa}` : g.status.detailFull;
-}
-
-// One pill per game: always shows the status; when a score exists it is also the reveal button.
-function statusControl(g) {
-  const stale = staleLabel(g);
-  const shown = () => (g.status.cls === "live" ? liveText(g, g.status.label) : g.status.label);
-  if (!hasScore(g)) {
-    const pill = el("span", "status " + (stale ? "warn" : g.status.cls), stale || shown());
-    pill.title = stale || g.status.full;
-    if (!stale && g.status.cls === "live") painters.set(g.id, () => { pill.textContent = shown(); });
-    return pill;
-  }
-  const btn = el("button", "status " + g.status.cls);
-  btn.type = "button";
-  const paint = () => {
-    const on = revealed.has(g.id);
-    btn.setAttribute("aria-pressed", on);
-    btn.replaceChildren();
-    if (on) {
-      btn.append(el("span", "score", `${g.score[0]} – ${g.score[1]}`), document.createTextNode(revealedDetail(g)));
-    } else {
-      const icon = el("span", "icon");
-      icon.innerHTML = EYE; // static markup defined above
-      btn.append(icon, document.createTextNode(shown()));
-    }
-    btn.title = on ? "Hide score" : "Show score";
-    btn.setAttribute("aria-label", `${on ? revealedFull(g) : g.status.full}. ${on ? "Hide" : "Show"} score for ${g.home} vs ${g.away}`);
-  };
-  painters.set(g.id, paint);
-  btn.addEventListener("click", () => {
-    if (revealed.has(g.id)) revealed.delete(g.id); else revealed.add(g.id);
-    paint();
-    refreshEyes();
-    refreshRevealed([g]);
-  });
-  paint();
-  return btn;
-}
-
-// "Show/hide every score" buttons: one per day (in its heading), one per competition (next to its chip)
-// and one per group (Spain, Europe...).
-function paintEye(btn, games, what, when) {
-  const ids = games.filter(hasScore).map((g) => g.id);
-  const all = ids.length > 0 && ids.every((id) => revealed.has(id));
-  const noun = [what, "scores", when || period()].filter(Boolean).join(" ");
-  const text = `${all ? "Hide" : "Show"} all ${noun}`;
-  btn.style.visibility = ids.length ? "" : "hidden"; // nothing to toggle: not shown, but keeps its space
-  btn.setAttribute("aria-pressed", all);
-  btn.innerHTML = all ? EYE_OFF : EYE;
-  btn.title = text;
-  btn.setAttribute("aria-label", text);
-}
-
-function refreshEyes() {
-  for (const c of COMPETITIONS) {
-    const btn = eyeButtons.get(c.key);
-    if (!btn) continue;
-    paintEye(btn, currentGames.filter((g) => g.comp.key === c.key), c.name); // none if deselected
-  }
-  for (const [name, ref] of groupControls) {
-    const n = ref.items.filter((c) => selected.has(c.key)).length;
-    ref.toggle.setAttribute("aria-pressed", n === 0 ? "false" : n === ref.items.length ? "true" : "mixed");
-    paintEye(ref.eye, currentGames.filter((g) => g.comp.group === name), name);
-  }
-  for (const [day, ref] of dayEyes) {
-    paintEye(ref.btn, ref.items, "", "on " + dayFmt.format(keyToDate(day)));
-  }
-}
-
-function toggleScores(games) {
-  const list = games.filter(hasScore);
-  const allOn = list.length > 0 && list.every((g) => revealed.has(g.id));
-  for (const g of list) {
-    if (allOn) revealed.delete(g.id); else revealed.add(g.id);
-    const paint = painters.get(g.id);
-    if (paint) paint();
-  }
-  refreshEyes();
-  refreshRevealed(list);
-}
-
-// Revealing a live score refetches it when it's over a minute old.
-function refreshRevealed(games) {
-  if (loading) return; // the load in progress already refetches old live data
-  const old = games.filter((g) => revealed.has(g.id) && g.status.cls === "live" && Date.now() - g.t >= RETURN_AGE);
-  if (!old.length) return;
-  for (const g of old) g.checking = true;
-  render();
-  load(new Set(old.map((g) => `${g.comp.slug}|${g.src}`)));
-}
-
-// Bring the chips' on/off look in line with `selected` without rebuilding them.
-function syncChips() {
-  for (const [key, b] of chipButtons) b.setAttribute("aria-pressed", selected.has(key));
-}
-
-function renderChips() {
-  const box = $("chips");
-  // Same competitions as last time (the usual case when changing weeks): keep the existing chips.
-  const sig = [...visibleKeys].join(",");
-  if (sig === chipSig && box.firstChild) { syncChips(); refreshEyes(); return; }
-  chipSig = sig;
-
-  eyeButtons.clear();
-  chipButtons.clear();
-  groupControls.clear();
-  const groups = [];
-  for (const c of COMPETITIONS) {
-    if (!visibleKeys.has(c.key)) continue; // no game this week: hide it
-    let g = groups.find((x) => x.name === c.group);
-    if (!g) { g = { name: c.group, items: [] }; groups.push(g); }
-    g.items.push(c);
-  }
-  const frag = document.createDocumentFragment();
-  for (const g of groups) {
-    const row = el("div", "group");
-
-    const head = el("div", "group-head");
-    const toggle = el("button", "group-toggle", g.name);
-    toggle.type = "button";
-    toggle.title = `Select or deselect all ${g.name} competitions`;
-    toggle.addEventListener("click", () => {
-      const allOn = g.items.every((c) => selected.has(c.key));
-      for (const c of g.items) { if (allOn) selected.delete(c.key); else selected.add(c.key); }
-      saveSelection();
-      syncChips();
-      render();
-      load();
-    });
-    const groupEye = el("button", "eye group-eye");
-    groupEye.type = "button";
-    groupEye.addEventListener("click", () => toggleScores(currentGames.filter((x) => x.comp.group === g.name)));
-    groupControls.set(g.name, { toggle, eye: groupEye, items: g.items });
-    head.append(toggle, groupEye);
-    row.append(head);
-
-    for (const c of g.items) {
-      const wrap = el("span", "chip-wrap");
-      const b = el("button", "chip");
-      b.type = "button";
-      b.style.setProperty("--c", c.color);
-      b.append(el("span", "dot"), document.createTextNode(c.name));
-      b.addEventListener("click", () => {
-        if (selected.has(c.key)) selected.delete(c.key); else selected.add(c.key);
-        syncChips();
-        saveSelection();
-        render();
-        load();
-      });
-      chipButtons.set(c.key, b);
-
-      const eye = el("button", "eye");
-      eye.type = "button";
-      eye.addEventListener("click", () => toggleScores(currentGames.filter((x) => x.comp.key === c.key)));
-      eyeButtons.set(c.key, eye);
-
-      wrap.append(b, eye);
-      row.append(wrap);
-    }
-    frag.append(row);
-  }
-  box.replaceChildren(frag);
-  $("hint").hidden = !groups.length;
-  syncChips();
-  refreshEyes();
-}
-
-/* ---------- automatic refresh: only while the page is visible ---------- */
 function schedule() {
   clearTimeout(timer);
   if (document.hidden) return;
   const now = Date.now();
-  let delay = IDLE_EVERY;
-  for (const g of currentGames) {
-    if (needsPolling(g.status, g.kickoff)) delay = Math.min(delay, g.failed ? 60e3 : g.t + LIVE_EVERY - now);
-    else if (g.kickoff > now && !isSettled(g.status)) delay = Math.min(delay, g.kickoff - now + 15e3);
-  }
-  timer = setTimeout(load, Math.max(delay, 15e3));
+  const waits = shownGames().map((g) => {
+    if (needsPolling(g.status, g.kickoff)) return g.failed ? MINUTE : g.fetchedAt + LIVE_EVERY - now;
+    return g.kickoff > now && !isSettled(g.status) ? g.kickoff - now + 15e3 : IDLE_EVERY;
+  });
+  timer = setTimeout(load, Math.max(Math.min(IDLE_EVERY, ...waits), 15e3));
 }
-function comeBack() {
-  if (document.hidden) { clearTimeout(timer); return; }
-  if (!hasRendered) return;
-  // hide outdated live information right away, before the new data arrives
-  let outdated = false;
-  for (const g of weekGames) {
-    if (isUnsettled(g.status, g.kickoff) && Date.now() - g.t >= RETURN_AGE) g.checking = outdated = true;
-  }
-  if (outdated) render();
+
+// A revealed live score that is over a minute old is fetched again.
+function refreshRevealed(games) {
+  if (state.loading) return;
+  const old = games.filter((g) => isRevealed(g) && g.status.cls === "live" && Date.now() - g.fetchedAt >= RETURN_AGE);
+  if (!old.length) return;
+  old.forEach((g) => state.checking.add(g.id));
+  load(new Set(old.map((g) => `${g.competition.slug}|${g.source}`)));
+}
+
+/* ---------- actions ---------- */
+function select(keys) { // all on → turn off, otherwise turn all on
+  const allOn = keys.every((key) => state.selected.has(key));
+  keys.forEach((key) => (allOn ? state.selected.delete(key) : state.selected.add(key)));
+  storage.set(KEYS.selected, JSON.stringify([...state.selected]));
   load();
 }
-document.addEventListener("visibilitychange", comeBack);
-window.addEventListener("focus", comeBack);
-window.addEventListener("online", comeBack);
-window.addEventListener("pageshow", (e) => { if (e.persisted) comeBack(); });
-setInterval(() => { if (!document.hidden) for (const paint of painters.values()) paint(); }, 30e3);
-
-/* ---------- wiring ---------- */
-function paintPicker() {
-  const todayKey = parisKey(new Date());
-  const { from, to } = bounds();
-  const a = dateToKey(from), b = dateToKey(to);
-  $("vday").setAttribute("aria-pressed", view === "day");
-  $("vweek").setAttribute("aria-pressed", view === "week");
-  $("month").textContent = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", month: "long", year: "numeric" }).format(month);
-  const cells = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].map((d) => el("span", "", d));
-  const m = month.getUTCMonth();
-  const end = new Date(Date.UTC(month.getUTCFullYear(), m + 1, 0, 12));
-  for (let d = mondayOf(month); d <= end || d.getUTCDay() !== 1; d = new Date(d.getTime() + DAY_MS)) {
-    const key = dateToKey(d);
-    const btn = el("button", (d.getUTCMonth() !== m ? "other " : "") + (key === todayKey ? "is-today" : ""), String(d.getUTCDate()));
-    btn.type = "button";
-    btn.setAttribute("aria-label", dayFmt.format(d));
-    btn.setAttribute("aria-pressed", key >= a && key <= b);
-    btn.addEventListener("click", () => pick(key));
-    cells.push(btn);
-  }
-  $("cal").replaceChildren(...cells);
+function toggleScores(games) {
+  const scored = games.filter(hasScore);
+  const allOn = scored.length > 0 && scored.every(isRevealed);
+  scored.forEach((g) => (allOn ? state.revealed.delete(g.id) : state.revealed.add(g.id)));
+  refreshRevealed(scored);
 }
-const showMonthOf = (key) => { month = keyToDate(key.slice(0, 8) + "01"); };
-function openPanel(open) {
-  if (open) { showMonthOf(anchor || parisKey(new Date())); paintPicker(); }
-  $("panel").hidden = !open;
-  $("range").setAttribute("aria-expanded", open);
-}
+const monthOf = (key, offset = 0) => {
+  const d = fromKey(key);
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + offset, 1, 12));
+};
 function pick(key) {
-  anchor = key === parisKey(new Date()) ? null : key;
-  openPanel(false);
+  state.anchor = key === dayKey(new Date()) ? null : key;
+  state.panel = false;
   $("range").focus();
   load();
 }
-function setView(next) {
-  view = next;
-  try { localStorage.setItem(VIEW_KEY, view); } catch (e) { /* ignore */ }
-  paintPicker();
+const systemDark = matchMedia("(prefers-color-scheme: dark)");
+const systemTheme = () => (systemDark.matches ? "dark" : "light");
+
+const ACTIONS = {
+  panel() { state.panel = !state.panel; if (state.panel) state.month = monthOf(state.anchor ?? dayKey(new Date())); },
+  view(view) { state.view = view; storage.set(KEYS.view, view); load(); },
+  month(step) { state.month = monthOf(toKey(state.month), Number(step)); },
+  today() { pick(dayKey(new Date())); },
+  pick,
+  competition(key) { select([key]); },
+  group(group) { select(COMPETITIONS.filter((c) => c.group === group && state.data.visible.has(c.key)).map((c) => c.key)); },
+  score(id) { toggleScores(shownGames().filter((g) => g.id === id)); },
+  eye(scope) { toggleScores(inScope(scope)); },
+  theme() {
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    storage.set(KEYS.theme, next === systemTheme() ? null : next);
+  },
+};
+
+/* ---------- wiring ---------- */
+document.addEventListener("click", (event) => {
+  if (!event.target.closest("#picker")) state.panel = false;
+  const button = event.target.closest("[data-action]");
+  if (button) ACTIONS[button.dataset.action](button.dataset.arg);
+  render();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || !state.panel) return;
+  state.panel = false;
+  render();
+  $("range").focus();
+});
+systemDark.addEventListener("change", () => {
+  if (storage.get(KEYS.theme)) return;
+  document.documentElement.dataset.theme = systemTheme();
+  render();
+});
+function comeBack() {
+  if (document.hidden) { clearTimeout(timer); return; }
+  if (!state.data) return;
+  for (const g of state.data.games) {
+    if (isUnsettled(g.status, g.kickoff) && Date.now() - g.fetchedAt >= RETURN_AGE) state.checking.add(g.id);
+  }
   load();
 }
-function stepMonth(n) {
-  month = new Date(Date.UTC(month.getUTCFullYear(), month.getUTCMonth() + n, 1, 12));
-  paintPicker();
-}
-$("range").addEventListener("click", () => openPanel($("panel").hidden));
-$("vday").addEventListener("click", () => setView("day"));
-$("vweek").addEventListener("click", () => setView("week"));
-$("now").addEventListener("click", () => pick(parisKey(new Date())));
-$("prev").addEventListener("click", () => stepMonth(-1));
-$("next").addEventListener("click", () => stepMonth(1));
-document.addEventListener("click", (e) => { if (!$("picker").contains(e.target)) openPanel(false); });
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !$("panel").hidden) { openPanel(false); $("range").focus(); }
-});
+document.addEventListener("visibilitychange", comeBack);
+addEventListener("focus", comeBack);
+addEventListener("online", comeBack);
+addEventListener("pageshow", (event) => { if (event.persisted) comeBack(); });
+setInterval(() => { if (!document.hidden) render(); }, 30e3);
 
 pruneCache();
 load();
