@@ -325,7 +325,9 @@ function fetchDay(competition, day, keep) {
   if (inflight.has(key)) return inflight.get(key);
 
   const url = `${API}${competition.slug}/scoreboard?dates=${day.replaceAll("-", "")}`;
-  const request = fetch(url, { cache: "no-store", signal: AbortSignal.timeout(15e3) })
+  const abort = new AbortController(); // not AbortSignal.timeout(): iOS 15 lacks it
+  const timeout = setTimeout(() => abort.abort(), 15e3);
+  const request = fetch(url, { cache: "no-store", signal: abort.signal })
     .then(async (response) => {
       if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText} (${url})`);
       const entry = { t: Date.now(), records: ((await response.json()).events ?? []).map(toRecord) };
@@ -334,7 +336,7 @@ function fetchDay(competition, day, keep) {
       return entry;
     })
     .catch((error) => ({ t: old?.t ?? 0, records: old?.records ?? [], error }))
-    .finally(() => inflight.delete(key));
+    .finally(() => { clearTimeout(timeout); inflight.delete(key); });
   inflight.set(key, request);
   return request;
 }
