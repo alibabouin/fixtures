@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fixtures</title>
+<style>
+:root { --bg:#eef1f4; --card:#fff; --ink:#17212b; --muted:#5b6875; --line:#d8dee5; }
+html.dark { --bg:#0f161d; --card:#18212a; --ink:#eef2f6; --muted:#9aa8b5; --line:#2b3743; }
+* { box-sizing:border-box; }
+body { margin:0; padding:10px; background:var(--bg); color:var(--ink); font:16px/1.35 -apple-system,sans-serif; -webkit-text-size-adjust:100%; }
+button { -webkit-appearance:none; font:inherit; color:inherit; background:var(--card); border:1px solid var(--line); border-radius:8px; min-height:40px; min-width:40px; padding:4px 8px; touch-action:manipulation; }
+svg { width:18px; height:18px; vertical-align:middle; }
+.bar, h2, .row, .meta { display:flex; align-items:center; }
+.grow { flex:1; min-width:0; }
+.bar button { margin-right:6px; }
+.bar button:last-child { margin-right:0; }
+#week { text-align:center; font-weight:700; margin-right:6px; }
+#info { color:var(--muted); font-size:13px; margin:6px 0; }
+h2 { font-size:16px; margin:18px 0 0; padding-bottom:4px; border-bottom:2px solid var(--ink); min-height:46px; }
+.game { display:flex; padding:10px 0; border-bottom:1px solid var(--line); }
+.time { width:50px; flex:none; font-weight:700; }
+.row > span:last-child { margin-left:8px; font-weight:700; }
+.team { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.meta { color:var(--muted); font-size:13px; margin-top:4px; }
+.dot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:6px; }
+.status { font-size:13px; white-space:nowrap; margin-left:8px; }
+span.status { padding:4px 8px; }
+button.status { border-style:dashed; }
+.live { color:#e03131; font-weight:700; }
+.message { color:var(--muted); text-align:center; margin:32px 0; }
+</style>
+</head>
+<body>
+<div class="bar">
+  <button id="prev" aria-label="Previous week">‹</button>
+  <div id="week" class="grow"></div>
+  <button id="next" aria-label="Next week">›</button>
+  <button id="today">Today</button>
+  <button id="theme" aria-label="Switch light or dark mode"></button>
+</div>
+<div id="info"></div>
+<div id="list"><p class="message">Loading games…</p></div>
+<script>
+// ES5 only: this has to run on iOS 10.3.
+(function () {
+"use strict";
+var API = "https://site.api.espn.com/apis/site/v2/sports/soccer/";
+var PREFIX = "fixtures:low:", MIN = 60000, HOUR = 60 * MIN, DAY = 24 * HOUR;
+var COMPS = [];
+[["#8e44ad", "eng.1 Premier League", "eng.fa FA Cup", "eng.league_cup Carabao Cup", "eng.charity Community Shield"],
+ ["#e03131", "esp.1 La Liga", "esp.copa_del_rey Copa del Rey", "esp.super_cup Supercopa"],
+ ["#1098ad", "ita.1 Serie A", "ita.coppa_italia Coppa Italia", "ita.super_cup Supercoppa"],
+ ["#e67700", "ger.1 Bundesliga", "ger.dfb_pokal DFB-Pokal", "ger.super_cup DFL-Supercup"],
+ ["#37b24d", "fra.1 Ligue 1", "fra.coupe_de_france Coupe de France", "fra.super_cup Trophée des Champions"],
+ ["#3b5bdb", "uefa.champions Champions League", "uefa.europa#fcc419 Europa League", "uefa.europa.conf#c2255c Conference League"]
+].forEach(function (group) {
+  group.slice(1).forEach(function (row) {
+    var space = row.indexOf(" "), id = row.slice(0, space).split("#");
+    COMPS.push({ slug: id[0], color: id[1] ? "#" + id[1] : group[0], name: row.slice(space + 1) });
+  });
+});
+
+function icon(paths) { return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + paths + '</svg>'; }
+var EYE = icon('<path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/>');
+var EYE_OFF = icon('<path d="M17.9 17.9A10 10 0 0 1 12 20C5 20 1 12 1 12a18 18 0 0 1 5.1-5.9M9.9 4.2A9 9 0 0 1 12 4c7 0 11 8 11 8a18 18 0 0 1-2.2 3.2M1 1l22 22"/>');
+var MOON = icon('<path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/>');
+var SUN = icon('<circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M1 12h2M21 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4"/>');
+
+function $(id) { return document.getElementById(id); }
+function get(key) { try { return localStorage.getItem(key); } catch (e) { return null; } }
+function set(key, value) { try { localStorage.setItem(key, value); } catch (e) {} }
+function esc(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;"); }
+function pad(n) { return (n < 10 ? "0" : "") + n; }
+
+// Paris time worked out by hand: summer time runs from the last Sunday of March to that of October.
+function lastSunday(year, month) { var d = new Date(Date.UTC(year, month + 1, 0, 1)); return d.getTime() - d.getUTCDay() * DAY; }
+function paris(ms) {
+  var y = new Date(ms).getUTCFullYear();
+  return new Date(ms + (ms >= lastSunday(y, 2) && ms < lastSunday(y, 9) ? 2 : 1) * HOUR);
+}
+function keyOf(d) { return d.toISOString().slice(0, 10); }
+function today() { return keyOf(paris(Date.now())); }
+function fromKey(key) { return Date.parse(key + "T12:00:00Z"); }
+function monday(key) { var t = fromKey(key); return t - (new Date(t).getUTCDay() + 6) % 7 * DAY; }
+var MONTHS = "January February March April May June July August September October November December".split(" ");
+var DAYS = "Sunday Monday Tuesday Wednesday Thursday Friday Saturday".split(" ");
+
+var chosen = null;           // Monday of the chosen week; null follows today
+var memory = {}, failed = {}, revealed = {}, queue = [], busy = {}, active = 0, timer = 0, shown = [];
+function weekStart() { return chosen === null ? monday(today()) : chosen; }
+
+function read(key) {
+  if (memory[key] === undefined) {
+    try { memory[key] = JSON.parse(get(PREFIX + key)); } catch (e) { memory[key] = null; }
+  }
+  return memory[key];
+}
+
+// Keep only what the page needs, so the saved copy stays small.
+function slim(event) {
+  var type = (event.status || {}).type || {};
+  var list = ((event.competitions || [])[0] || {}).competitors || [];
+  function side(where) {
+    var c = list.filter(function (x) { return x.homeAway === where; })[0] || {};
+    return [(c.team || {}).displayName || "?", c.score, c.shootoutScore];
+  }
+  return [event.id, event.date, type.state, (type.name || "") + " " + (type.description || ""),
+    (event.status || {}).period, (event.status || {}).displayClock, side("home"), side("away")];
+}
+
+function toGame(r, comp, key, entry) {
+  var m = /(\d+)-(\d+)-(\d+)T(\d+):(\d+)/.exec(r[1]);
+  var kickoff = Date.UTC(m[1], m[2] - 1, m[3], m[4], m[5]);
+  var text = String(r[3]).toUpperCase(), state = r[2], label = "", cls = "";
+  var off = [["POSTPONED", "PP"], ["DELAYED", "DLY"], ["SUSPENDED", "SUSP"], ["ABANDONED", "ABD"], ["CANCEL", "CANC"], ["FORFEIT", "FF"]]
+    .filter(function (x) { return text.indexOf(x[0]) >= 0; })[0];
+  var pens = /PENALT|SHOOTOUT|_PEN\b/.test(text);
+  if (off) label = off[1];
+  else if (state === "post") { label = "FT"; cls = "done"; }
+  else if (state === "in") {
+    cls = "live";
+    label = /HALFTIME/.test(text) ? "HT" : /EXTRA|SHOOTOUT|PENALT|REGULATION/.test(text) ? "Live" : r[4] === 1 ? "1H" : r[4] === 2 ? "2H" : "Live";
+  } else label = "Sched";
+  return { id: comp.slug + r[0], comp: comp, kickoff: kickoff, day: keyOf(paris(kickoff)), state: state, cls: cls, label: label,
+    off: off ? off[1] : "", pens: pens, aet: /EXTRA TIME|_AET\b/.test(text), halftime: /HALFTIME|END_PERIOD/.test(text),
+    period: r[4], clock: r[5] || "", home: r[6], away: r[7], t: entry.t, failed: failed[key] };
+}
+
+function settled(g) { return g.cls === "done" || ["PP", "ABD", "CANC", "FF"].indexOf(g.off) >= 0; }
+function unsettled(g) { return !settled(g) && (g.state === "in" || g.kickoff <= Date.now()); }
+function polling(g) { return unsettled(g) && (g.state === "in" || Date.now() - g.kickoff < 6 * HOUR); }
+function stale(g) { return unsettled(g) && (g.failed || Date.now() - g.t > 6 * MIN); }
+function hasScore(g) { return !stale(g) && !g.off && (g.state === "in" || g.state === "post") && g.home[1] != null && g.away[1] != null; }
+
+// Every competition, on each day of the week plus one either side.
+function wanted() {
+  var list = [];
+  COMPS.forEach(function (comp) {
+    for (var i = -1; i <= 7; i++) {
+      var day = keyOf(new Date(weekStart() + i * DAY));
+      list.push({ comp: comp, day: day, key: comp.slug + "|" + day });
+    }
+  });
+  return list;
+}
+
+function fresh(job) {
+  var entry = read(job.key);
+  if (!entry || failed[job.key]) return false;
+  var age = Date.now() - entry.t, distance = (fromKey(job.day) - fromKey(today())) / DAY;
+  if (entry.r.some(function (r) { return polling(toGame(r, job.comp, job.key, entry)); })) return age < MIN;
+  if (distance < -1) return age < 6 * HOUR;
+  return age < (distance <= 1 && entry.r.length ? 30 * MIN : 3 * HOUR);
+}
+
+function load() {
+  clearTimeout(timer);
+  var now = today();
+  queue = wanted().filter(function (job) { return !busy[job.key] && !fresh(job); });
+  // Days nearest to today first, so the useful games show up early.
+  queue.sort(function (a, b) { return Math.abs(fromKey(a.day) - fromKey(now)) - Math.abs(fromKey(b.day) - fromKey(now)); });
+  pump();
+  render();
+  if (!active) schedule();
+}
+
+// A few requests at a time, to go easy on an old phone.
+function pump() {
+  while (active < 6 && queue.length) request(queue.shift());
+}
+
+function request(job) {
+  var xhr = new XMLHttpRequest();
+  active++;
+  busy[job.key] = true;
+  xhr.open("GET", API + job.comp.slug + "/scoreboard?dates=" + job.day.replace(/-/g, ""));
+  xhr.timeout = 15000;
+  xhr.onloadend = function () {
+    active--;
+    delete busy[job.key];
+    try {
+      if (xhr.status !== 200) throw new Error();
+      memory[job.key] = { t: Date.now(), r: (JSON.parse(xhr.responseText).events || []).map(slim) };
+      set(PREFIX + job.key, JSON.stringify(memory[job.key]));
+      delete failed[job.key];
+    } catch (e) { failed[job.key] = true; }
+    pump();
+    // Redraw every few answers, not after each one.
+    if (!active) { render(); schedule(); }
+    else if ((active + queue.length) % 8 === 0) render();
+  };
+  xhr.send();
+}
+
+function schedule() {
+  clearTimeout(timer);
+  if (document.hidden) return;
+  var wait = 30 * MIN;
+  shown.forEach(function (g) {
+    if (polling(g)) wait = Math.min(wait, g.failed ? MIN : g.t + 5 * MIN - Date.now());
+    else if (g.kickoff > Date.now()) wait = Math.min(wait, g.kickoff - Date.now() + 15000);
+  });
+  if (wanted().some(function (job) { return failed[job.key]; })) wait = Math.min(wait, MIN);
+  timer = setTimeout(load, Math.max(wait, 15000));
+}
+
+// "2H 67′": the minute advances locally between refreshes.
+function minute(g) {
+  var m = /^(\d+)'?(?:\s*\+\s*(\d+))?/.exec(g.clock);
+  if (!m || g.cls !== "live" || g.label === "HT") return g.label;
+  var passed = g.halftime ? 0 : Math.floor((Date.now() - g.t) / MIN), cap = [45, 45, 90, 105, 120][g.period] || 120;
+  var main = +m[1], extra = +(m[2] || 0);
+  if (extra) extra += passed; else main += passed;
+  if (!extra && passed && main > cap) return g.label + " " + cap + "+′";
+  return g.label + " " + main + (extra ? "+" + extra : "") + "′";
+}
+
+function gameHtml(g) {
+  var open = revealed[g.id] && hasScore(g);
+  var label = stale(g) ? "Not updated" : minute(g), status;
+  if (open && g.cls === "done") label = g.pens ? "PEN" : g.aet ? "AET" : "FT";
+  if (hasScore(g)) status = '<button class="status ' + g.cls + '" data-game="' + esc(g.id) + '" aria-label="' + (open ? "Hide" : "Show") + ' score">' + (open ? EYE_OFF : EYE) + " " + label + "</button>";
+  else status = '<span class="status">' + label + "</span>";
+  function team(side) {
+    var score = "";
+    if (open) score = esc(side[1]) + (g.pens && side[2] != null ? " (" + esc(side[2]) + ")" : "");
+    return '<div class="row"><span class="grow team">' + esc(side[0]) + "</span><span>" + score + "</span></div>";
+  }
+  var time = paris(g.kickoff);
+  return '<div class="game"><div class="time">' + pad(time.getUTCHours()) + ":" + pad(time.getUTCMinutes()) + '</div><div class="grow">' +
+    team(g.home) + team(g.away) + '<div class="meta"><span class="grow"><span class="dot" style="background:' + g.comp.color + '"></span>' +
+    g.comp.name + "</span>" + status + "</div></div></div>";
+}
+
+var lastHtml = "";
+function render() {
+  var start = new Date(weekStart()), end = new Date(weekStart() + 6 * DAY);
+  var first = keyOf(start), last = keyOf(end), seen = {}, failures = 0, updated = 0;
+  var jobs = wanted();
+  shown = [];
+  jobs.forEach(function (job) {
+    var entry = read(job.key);
+    if (failed[job.key]) failures++;
+    if (!entry) return;
+    updated = Math.max(updated, entry.t);
+    entry.r.forEach(function (r) {
+      var g = toGame(r, job.comp, job.key, entry);
+      if (g.day >= first && g.day <= last && !seen[g.id]) { seen[g.id] = true; shown.push(g); }
+    });
+  });
+  shown.sort(function (a, b) { return a.kickoff - b.kickoff; });
+
+  function short(d) { return d.getUTCDate() + " " + MONTHS[d.getUTCMonth()].slice(0, 3); }
+  $("week").textContent = (start.getUTCMonth() === end.getUTCMonth() ? start.getUTCDate() : short(start) + " ") + "–" +
+    (start.getUTCMonth() === end.getUTCMonth() ? "" : " ") + short(end);
+  var at = paris(updated), info = [];
+  if (active) info.push("Loading…");
+  else if (updated) info.push("Updated " + pad(at.getUTCHours()) + ":" + pad(at.getUTCMinutes()));
+  info.push("Paris time");
+  if (failures) info.push(failures + " of " + jobs.length + " requests failed");
+  $("info").textContent = info.join(" · ");
+
+  var html = "", day = "", now = today();
+  shown.forEach(function (g) {
+    if (g.day !== day) {
+      day = g.day;
+      var scored = shown.filter(function (x) { return x.day === day && hasScore(x); });
+      var all = scored.every(function (x) { return revealed[x.id]; });
+      var d = new Date(fromKey(day));
+      html += '<h2><span class="grow">' + DAYS[d.getUTCDay()] + " " + d.getUTCDate() + " " + MONTHS[d.getUTCMonth()] + (day === now ? " · Today" : "") + "</span>" +
+        (scored.length ? '<button data-day="' + day + '" aria-label="' + (all ? "Hide" : "Show") + ' all scores">' + (all ? EYE_OFF : EYE) + "</button>" : "") + "</h2>";
+    }
+    html += gameHtml(g);
+  });
+  if (!html) html = '<p class="message">' + (active ? "Loading games…" : failures ? "Games could not be loaded." : "No games this week.") + "</p>";
+  if (html !== lastHtml) $("list").innerHTML = lastHtml = html;
+}
+
+$("list").addEventListener("click", function (event) {
+  var node = event.target;
+  while (node && node.nodeName !== "BUTTON") node = node.parentNode;
+  if (!node) return;
+  var id = node.getAttribute("data-game"), day = node.getAttribute("data-day");
+  var games = shown.filter(function (g) { return hasScore(g) && (g.id === id || g.day === day); });
+  var hide = games.every(function (g) { return revealed[g.id]; });
+  games.forEach(function (g) { revealed[g.id] = !hide; });
+  if (hide) render(); else load(); // revealing also refreshes old live scores
+});
+
+function go(week) { chosen = week; window.scrollTo(0, 0); load(); }
+$("prev").onclick = function () { go(weekStart() - 7 * DAY); };
+$("next").onclick = function () { go(weekStart() + 7 * DAY); };
+$("today").onclick = function () { go(null); };
+
+function theme(dark) {
+  document.documentElement.className = dark ? "dark" : "";
+  $("theme").innerHTML = dark ? SUN : MOON;
+}
+var saved = get("fixtures:theme");
+theme(saved ? saved === "dark" : !!(window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches));
+$("theme").onclick = function () {
+  var dark = document.documentElement.className !== "dark";
+  set("fixtures:theme", dark ? "dark" : "light");
+  theme(dark);
+};
+
+function comeBack() { if (document.hidden) clearTimeout(timer); else load(); }
+document.addEventListener("visibilitychange", comeBack);
+window.addEventListener("pageshow", comeBack);
+window.addEventListener("online", comeBack);
+window.addEventListener("focus", comeBack);
+setInterval(function () { if (!document.hidden) render(); }, 30000);
+
+// Drop saved games that haven't been refreshed for two weeks.
+try {
+  Object.keys(localStorage).forEach(function (key) {
+    if (key.indexOf(PREFIX) !== 0) return;
+    var entry = JSON.parse(localStorage.getItem(key));
+    if (!entry || Date.now() - entry.t > 14 * DAY) localStorage.removeItem(key);
+  });
+} catch (e) {}
+load();
+})();
+</script>
+</body>
+</html>
