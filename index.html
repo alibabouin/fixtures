@@ -61,11 +61,12 @@
   }
 
   header { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; }
-  header h1 { margin: 0; font-size: 1.9rem; font-weight: 700; letter-spacing: -0.02em; }
-  header p { margin: .25rem 0 0; color: var(--muted); }
+  .intro { margin: .75rem 0 1.25rem; color: var(--muted); }
+  .hint { margin: 0 0 .5rem; color: var(--muted); }
+  .hint[hidden] { display: none; }
 
-  .nav { position: relative; margin: 1.25rem 0 .75rem; }
-  #range { font-weight: 700; font-variant-numeric: tabular-nums; }
+  .nav { position: relative; flex: 1; min-width: 0; }
+  #range { font-size: clamp(1rem, 4.2vw, 1.25rem); text-align: left; font-weight: 700; font-variant-numeric: tabular-nums; }
   #range::after { content: " ▾"; }
   #panel { position: absolute; top: calc(100% + .4rem); left: 0; z-index: 5; width: min(21rem, 100%); padding: .75rem;
     background: var(--surface); border: 1px solid var(--line); border-radius: .75rem; box-shadow: 0 8px 24px rgb(0 0 0 / .18); }
@@ -117,7 +118,6 @@
   }
   .eye svg { width: 1.05rem; height: 1.05rem; }
   .eye[aria-pressed="true"] { color: var(--ink); }
-  .eye:disabled { opacity: .3; }
   .day-eye { margin-left: auto; }
   .theme-btn { flex: none; min-height: 2.5rem; min-width: 2.5rem; }
   .theme-btn svg { width: 1.3rem; height: 1.3rem; }
@@ -174,30 +174,27 @@
 <body>
 <main>
   <header>
-    <div>
-      <h1>Games</h1>
-      <p>Kickoff times in Paris time. Scores stay hidden until you reveal them: tap a game’s status, or the eye next to a day, a group or a competition.</p>
+    <div class="nav" id="picker">
+      <button id="range" type="button" aria-expanded="false" aria-controls="panel"></button>
+      <div id="panel" role="group" aria-label="Choose a day or week" hidden>
+        <div class="row">
+          <div class="seg"><button id="vday" type="button">Day</button><button id="vweek" type="button">Week</button></div>
+          <button id="now" type="button">Today</button>
+        </div>
+        <div class="row">
+          <button id="prev" type="button" aria-label="Previous month">‹</button>
+          <strong id="month" aria-live="polite"></strong>
+          <button id="next" type="button" aria-label="Next month">›</button>
+        </div>
+        <div class="cal" id="cal"></div>
+      </div>
     </div>
     <button id="theme" class="eye theme-btn" type="button"></button>
   </header>
-
-  <div class="nav" id="picker">
-    <button id="range" type="button" aria-expanded="false" aria-controls="panel"></button>
-    <div id="panel" role="group" aria-label="Choose a day or week" hidden>
-      <div class="row">
-        <div class="seg"><button id="vday" type="button">Day</button><button id="vweek" type="button">Week</button></div>
-        <button id="now" type="button">Today</button>
-      </div>
-      <div class="row">
-        <button id="prev" type="button" aria-label="Previous month">‹</button>
-        <strong id="month" aria-live="polite"></strong>
-        <button id="next" type="button" aria-label="Next month">›</button>
-      </div>
-      <div class="cal" id="cal"></div>
-    </div>
-  </div>
+  <p class="intro">Kickoff times in Paris time. Scores stay hidden until you reveal them: tap a game’s status, or the eye next to a day, a group or a competition.</p>
 
   <div id="content">
+    <p class="hint" id="hint" hidden>Tap a competition to show or hide it. Tap a group name, such as England or Europe, to show or hide all its competitions.</p>
     <div class="chips" id="chips" role="group" aria-label="Competitions"></div>
     <div id="errors"></div>
     <div id="games" aria-live="polite"></div>
@@ -538,7 +535,7 @@ async function load(only) { // only: limit requests to these "slug|day" keys
   const rangeKey = fromKey + toKey;
 
   $("range").textContent = view === "day" ? `${dayFmt.format(from)} ${from.getUTCFullYear()}`
-    : `${shortFmt.format(from)} – ${shortYearFmt.format(to)}`;
+    : `${from.getUTCMonth() === to.getUTCMonth() ? from.getUTCDate() : shortFmt.format(from)} – ${shortYearFmt.format(to)}`;
 
   // Nothing is cleared here: the previous week stays on screen (dimmed only if loading is slow)
   // and is swapped for the new one in a single step below.
@@ -747,10 +744,8 @@ function paintEye(btn, games, what, when) {
   const ids = games.filter(hasScore).map((g) => g.id);
   const all = ids.length > 0 && ids.every((id) => revealed.has(id));
   const noun = [what, "scores", when || period()].filter(Boolean).join(" ");
-  const text = ids.length === 0
-    ? `No ${noun} to show`
-    : `${all ? "Hide" : "Show"} all ${noun}`;
-  btn.disabled = ids.length === 0;
+  const text = `${all ? "Hide" : "Show"} all ${noun}`;
+  btn.style.visibility = ids.length ? "" : "hidden"; // nothing to toggle: not shown, but keeps its space
   btn.setAttribute("aria-pressed", all);
   btn.innerHTML = all ? EYE_OFF : EYE;
   btn.title = text;
@@ -761,9 +756,7 @@ function refreshEyes() {
   for (const c of COMPETITIONS) {
     const btn = eyeButtons.get(c.key);
     if (!btn) continue;
-    const show = selected.has(c.key);
-    btn.style.visibility = show ? "visible" : "hidden"; // keeps its space, so the row doesn't shift
-    if (show) paintEye(btn, currentGames.filter((g) => g.comp.key === c.key), c.name);
+    paintEye(btn, currentGames.filter((g) => g.comp.key === c.key), c.name); // none if deselected
   }
   for (const [name, ref] of groupControls) {
     const n = ref.items.filter((c) => selected.has(c.key)).length;
@@ -868,6 +861,7 @@ function renderChips() {
     frag.append(row);
   }
   box.replaceChildren(frag);
+  $("hint").hidden = !groups.length;
   syncChips();
   refreshEyes();
 }
